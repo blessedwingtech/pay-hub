@@ -7,6 +7,8 @@ const BAZIK_WEBHOOK_SECRET = process.env.BAZIK_WEBHOOK_SECRET || "whsec_ee0e56e5
 const BAZIK_BASE_URL = (process.env.BAZIK_BASE_URL || "https://api.bazik.io").replace(/\/+$/, "");
 
 export function isBazikConfigured(): boolean {
+  if (process.env.MONCASH_ENABLED?.toLowerCase() === "false") return false;
+  if (process.env.BAZIK_ENABLED?.toLowerCase() === "false") return false;
   return Boolean(
     BAZIK_USER_ID &&
     BAZIK_SECRET_KEY &&

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { runRenewalsAndRemindersCheck } from "@/lib/recurring";
+import { processPendingWebhookRetries } from "@/lib/webhook-dispatcher";
 
 export async function GET(req: NextRequest) {
   try {
@@ -13,12 +14,16 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    const summary = await runRenewalsAndRemindersCheck();
+    const [summary, webhookRetries] = await Promise.all([
+      runRenewalsAndRemindersCheck(),
+      processPendingWebhookRetries(),
+    ]);
 
     return NextResponse.json({
       success: true,
       timestamp: new Date().toISOString(),
       summary,
+      webhookRetries,
     });
   } catch (error: any) {
     console.error("[CRON check-renewals] Error:", error);

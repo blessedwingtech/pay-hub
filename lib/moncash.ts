@@ -15,14 +15,31 @@ const MONCASH_GATEWAY_URL =
     ? "https://moncashbutton.digicelgroup.com/Moncash-middleware/Payment/Redirect"
     : "https://sandbox.moncashbutton.digicelgroup.com/Moncash-middleware/Payment/Redirect";
 
+export function isMonCashDirectConfigured(): boolean {
+  if (process.env.MONCASH_ENABLED?.toLowerCase() === "false") return false;
+  const id = (process.env.MONCASH_CLIENT_ID || clientId).trim();
+  const secret = (process.env.MONCASH_CLIENT_SECRET || clientSecret).trim();
+  if (!id || !secret) return false;
+  const dummyMarkers = [
+    "placeholder",
+    "...",
+    "moncash_test_client",
+    "moncash_test_secret",
+    "moncash_client_id",
+    "moncash_client_secret",
+  ];
+  const lowerId = id.toLowerCase();
+  const lowerSecret = secret.toLowerCase();
+  if (dummyMarkers.some((m) => lowerId.includes(m) || lowerSecret.includes(m))) {
+    return false;
+  }
+  return id.length >= 8 && secret.length >= 8;
+}
+
 export function isMonCashConfigured(): boolean {
+  if (process.env.MONCASH_ENABLED?.toLowerCase() === "false") return false;
   if (isBazikConfigured()) return true;
-  return Boolean(
-    clientId &&
-    clientSecret &&
-    !clientId.includes("placeholder") &&
-    !clientSecret.includes("placeholder")
-  );
+  return isMonCashDirectConfigured();
 }
 
 let cachedToken: { token: string; expiresAt: number } | null = null;

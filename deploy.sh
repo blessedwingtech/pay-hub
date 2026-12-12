@@ -78,6 +78,7 @@ echo -e "${GREEN}✓ Schéma de base de données à jour.${NC}"
 # 5. Construction et démarrage des conteneurs
 echo -e "\n${BOLD}[5/6] Build et démarrage de Pay-Hub (Next.js Standalone)...${NC}"
 $DOCKER_COMPOSE_CMD up -d --build --remove-orphans
+$DOCKER_COMPOSE_CMD exec -T -u root payhub-app npx --yes prisma@5 db push || true
 
 echo -e "${GREEN}✓ Conteneurs Pay-Hub démarrés en arrière-plan.${NC}"
 $DOCKER_COMPOSE_CMD ps

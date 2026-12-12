@@ -1,26 +1,32 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { executeStripePayout } from "@/lib/stripe";
-import { executePayPalPayout } from "@/lib/paypal";
-import { executeMonCashPayout } from "@/lib/moncash";
+import { executeStripePayout, isStripeConfigured } from "@/lib/stripe";
+import { executePayPalPayout, isPayPalConfigured } from "@/lib/paypal";
+import { executeMonCashPayout, isMonCashDirectConfigured } from "@/lib/moncash";
 import { dispatchWebhookToSatellite } from "@/lib/webhook-dispatcher";
 import { SatelliteSite, PayoutChannel, PayoutRequestParams } from "@/lib/types";
+import { verifySatelliteApiAuth } from "@/lib/auth";
+import { convertUsdToHtg, getUsdToHtgRate } from "@/lib/currency";
 
 export async function POST(req: NextRequest) {
   try {
-    // Security check: verify Bearer Token / Webhook secret
-    const authHeader = req.headers.get("authorization");
-    const secret = process.env.PAY_HUB_WEBHOOK_SECRET;
+    const body: PayoutRequestParams = await req.json();
+    const rawSourceSite = body.sourceSite || (body as any).source_site || "BITTONIK";
+    const sourceSite = String(rawSourceSite).toUpperCase().trim() as SatelliteSite;
 
-    if (secret && authHeader !== `Bearer ${secret}`) {
+    // Security check: verify API Key / Bearer Token
+    const auth = await verifySatelliteApiAuth(req, sourceSite);
+    if (!auth.authorized) {
       return NextResponse.json(
-        { error: "Non autorisé: Clé secrète Pay-Hub invalide ou manquante" },
+        { error: "Non autorisé : clé secrète Pay-Hub invalide ou manquante." },
         { status: 401 }
       );
     }
 
-    const body: PayoutRequestParams = await req.json();
-    const { sellerId, sourceSite, amount, currency = "USD", channel, destination, metadata } = body;
+    const sellerId = body.sellerId || (body as any).seller_id || (body as any).beneficiary_id;
+    const { amount, currency = "USD", destination, metadata = {} } = body;
+    const channel = String(body.channel || "").toUpperCase().trim() as PayoutChannel;
+    const webhookUrl = body.webhookUrl || (body as any).webhook_url || null;
 
     if (!sellerId || !sourceSite || !amount || !channel || !destination) {
       return NextResponse.json(
@@ -34,50 +40,95 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Montant de retrait invalide" }, { status: 400 });
     }
 
+    // Upfront check whether automated B2C payout credentials are active for this channel
+    if (channel === "STRIPE" && !isStripeConfigured()) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "CHANNEL_PAYOUT_UNAVAILABLE",
+          error: "Le décaissement automatique Stripe Connect n'est pas activé sur Pay-Hub.",
+        },
+        { status: 503 }
+      );
+    }
+    if (channel === "PAYPAL" && !isPayPalConfigured()) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "CHANNEL_PAYOUT_UNAVAILABLE",
+          error: "Le décaissement automatique PayPal Payouts n'est pas activé sur Pay-Hub.",
+        },
+        { status: 503 }
+      );
+    }
+    if (channel === "MONCASH" && !isMonCashDirectConfigured()) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "CHANNEL_PAYOUT_UNAVAILABLE",
+          error:
+            "Le décaissement automatique B2C MonCash requiert des clés Digicel Corporate B2C dédiées. Veuillez traiter ce retrait via validation manuelle admin.",
+        },
+        { status: 503 }
+      );
+    }
+
+    const cleanCurrency = currency.toUpperCase().trim();
+    const preservedMeta =
+      metadata && typeof metadata === "object" && !Array.isArray(metadata)
+        ? { ...metadata }
+        : {};
+
     // Create pending payout record
     const payout = await prisma.payout.create({
       data: {
-        sellerId,
-        sourceSite: sourceSite as SatelliteSite,
+        sellerId: String(sellerId),
+        sourceSite,
         amount: numAmount,
-        currency: currency.toUpperCase(),
-        channel: channel as PayoutChannel,
+        currency: cleanCurrency,
+        channel,
         destination,
         status: "PROCESSING",
-        metadata: metadata as any,
+        metadata: preservedMeta as any,
       },
     });
 
     let providerPayoutId: string | null = null;
     let payoutStatus: "SUCCEEDED" | "PROCESSING" | "FAILED" = "PROCESSING";
     let failureReason: string | null = null;
+    let settledHtgAmount: number | undefined = undefined;
+    let exchangeRateUsed: number | undefined = undefined;
 
     try {
       if (channel === "STRIPE") {
         const stripeRes = await executeStripePayout({
           amount: numAmount,
-          currency,
+          currency: cleanCurrency,
           destinationAccount: destination,
-          description: `Retrait ShopTonik Vendeur ${sellerId}`,
-          metadata: { payoutId: payout.id, sellerId },
+          description: `Retrait ${sourceSite} Bénéficiaire ${sellerId}`,
+          metadata: { payoutId: payout.id, sellerId: String(sellerId), sourceSite },
         });
         providerPayoutId = stripeRes.transferId;
         payoutStatus = "SUCCEEDED";
       } else if (channel === "PAYPAL") {
         const paypalRes = await executePayPalPayout({
           amount: numAmount,
-          currency,
+          currency: cleanCurrency,
           recipientEmail: destination,
-          sellerId,
-          note: `Reversement ShopTonik - ${sellerId}`,
+          sellerId: String(sellerId),
+          note: `Reversement ${sourceSite} - ${sellerId}`,
         });
         providerPayoutId = paypalRes.payoutBatchId;
-        payoutStatus = "PROCESSING"; // PayPal batch starts in PENDING/PROCESSING
+        payoutStatus = "PROCESSING"; // PayPal batch starts in PENDING/PROCESSING until webhook
       } else if (channel === "MONCASH") {
+        exchangeRateUsed = await getUsdToHtgRate();
+        settledHtgAmount =
+          cleanCurrency === "HTG" ? Math.round(numAmount) : await convertUsdToHtg(numAmount);
+
         const moncashRes = await executeMonCashPayout({
-          amount: currency.toUpperCase() === "HTG" ? numAmount : numAmount * 132,
+          amount: settledHtgAmount,
           phoneNumber: destination,
-          sellerId,
+          sellerId: String(sellerId),
         });
         providerPayoutId = moncashRes.disbursementId;
         payoutStatus = "SUCCEEDED";
@@ -100,25 +151,32 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    // Notify satellite asynchronously via signed webhook
-    await dispatchWebhookToSatellite({
-      eventType: payoutStatus === "SUCCEEDED" ? "payout.succeeded" : "payout.failed",
-      sourceSite: sourceSite,
-      targetWebhookUrl: body.webhookUrl || null,
-      data: {
-        payoutId: updatedPayout.id,
-        sellerId,
-        amount: numAmount,
-        currency,
-        status: payoutStatus,
-        provider: channel,
-        destination,
-        metadata: {
-          failureReason,
-          providerPayoutId,
+    // Notify satellite via signed webhook (only final states SUCCEEDED or FAILED; PROCESSING waits for PayPal webhook)
+    if (payoutStatus === "SUCCEEDED" || payoutStatus === "FAILED") {
+      await dispatchWebhookToSatellite({
+        eventType: payoutStatus === "SUCCEEDED" ? "payout.succeeded" : "payout.failed",
+        sourceSite,
+        targetWebhookUrl: webhookUrl,
+        data: {
+          payoutId: updatedPayout.id,
+          sellerId: String(sellerId),
+          amount: numAmount,
+          currency: cleanCurrency,
+          ...(settledHtgAmount !== undefined ? { settledAmount: settledHtgAmount, settledCurrency: "HTG" } : {}),
+          ...(exchangeRateUsed !== undefined ? { exchangeRate: exchangeRateUsed } : {}),
+          status: payoutStatus,
+          provider: channel,
+          paymentMethod: channel,
+          destination,
+          reason: failureReason || undefined,
+          metadata: preservedMeta,
+          providerDetails: {
+            providerPayoutId,
+            failureReason,
+          },
         },
-      },
-    });
+      });
+    }
 
     if (payoutStatus === "FAILED") {
       return NextResponse.json(
@@ -136,6 +194,7 @@ export async function POST(req: NextRequest) {
       payoutId: payout.id,
       status: payoutStatus,
       providerPayoutId,
+      ...(settledHtgAmount !== undefined ? { settledAmount: settledHtgAmount, settledCurrency: "HTG" } : {}),
     });
   } catch (error: any) {
     console.error("[API payouts/create] Uncaught Error:", error);

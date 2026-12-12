@@ -10,12 +10,24 @@ const PAYPAL_API_BASE =
     : "https://api-m.sandbox.paypal.com";
 
 export function isPayPalConfigured(): boolean {
-  return Boolean(
-    clientId &&
-    clientSecret &&
-    !clientId.includes("placeholder") &&
-    !clientSecret.includes("placeholder")
-  );
+  if (process.env.PAYPAL_ENABLED?.toLowerCase() === "false") return false;
+  const id = (process.env.PAYPAL_CLIENT_ID || clientId).trim();
+  const secret = (process.env.PAYPAL_CLIENT_SECRET || clientSecret).trim();
+  if (!id || !secret) return false;
+  const dummyMarkers = [
+    "placeholder",
+    "...",
+    "paypal_test_id",
+    "paypal_test_secret",
+    "paypal_client_id",
+    "paypal_client_secret",
+  ];
+  const lowerId = id.toLowerCase();
+  const lowerSecret = secret.toLowerCase();
+  if (dummyMarkers.some((m) => lowerId.includes(m) || lowerSecret.includes(m))) {
+    return false;
+  }
+  return id.length >= 12 && secret.length >= 12;
 }
 
 let cachedToken: { token: string; expiresAt: number } | null = null;
@@ -75,6 +87,7 @@ export async function createPayPalOrder(params: {
   returnUrl: string;
   cancelUrl?: string;
   satelliteUserId: string;
+  transactionId?: string;
 }): Promise<{ orderId: string; approveUrl: string }> {
   const token = await getPayPalAccessToken();
 
@@ -86,6 +99,7 @@ export async function createPayPalOrder(params: {
     purchase_units: [
       {
         reference_id: `${params.sourceSite}:${params.satelliteUserId}`,
+        ...(params.transactionId ? { custom_id: params.transactionId } : {}),
         description: params.description || `Paiement ${params.sourceSite}`,
         amount: {
           currency_code: currency,
@@ -150,6 +164,9 @@ export async function capturePayPalOrder(orderId: string): Promise<{
   id: string;
   status: string;
   captureId?: string;
+  capturedAmount?: number;
+  capturedCurrency?: string;
+  providerFee?: number | null;
 }> {
   const token = await getPayPalAccessToken();
 
@@ -164,18 +181,27 @@ export async function capturePayPalOrder(orderId: string): Promise<{
   if (!response.ok) {
     const errorText = await response.text();
     if (errorText.includes("ORDER_ALREADY_CAPTURED")) {
-      return { id: orderId, status: "COMPLETED" };
+      return { id: orderId, status: "COMPLETED", providerFee: null };
     }
     throw new Error(`PayPal Capture Failed (${response.status}): ${errorText}`);
   }
 
   const data = await response.json();
-  const captureId = data.purchase_units?.[0]?.payments?.captures?.[0]?.id;
+  const capture = data.purchase_units?.[0]?.payments?.captures?.[0];
+  const captureId = capture?.id;
+  const rawFee = capture?.seller_receivable_breakdown?.paypal_fee?.value;
+  const providerFee = rawFee !== undefined && rawFee !== null ? Number(rawFee) : null;
+  const rawCapturedAmt = capture?.amount?.value;
+  const capturedAmount = rawCapturedAmt !== undefined ? Number(rawCapturedAmt) : undefined;
+  const capturedCurrency = capture?.amount?.currency_code;
 
   return {
     id: data.id,
     status: data.status,
     captureId,
+    capturedAmount,
+    capturedCurrency,
+    providerFee: Number.isFinite(providerFee) ? providerFee : null,
   };
 }
 

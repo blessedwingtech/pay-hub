@@ -4,8 +4,19 @@ import { SatelliteSite, TransactionType } from "./types";
 const stripeSecretKey = process.env.STRIPE_SECRET_KEY || "sk_test_placeholder";
 
 export function isStripeConfigured(): boolean {
-  const key = process.env.STRIPE_SECRET_KEY;
-  return Boolean(key && !key.includes("placeholder") && key.startsWith("sk_"));
+  if (process.env.STRIPE_ENABLED?.toLowerCase() === "false") return false;
+  const key = process.env.STRIPE_SECRET_KEY?.trim();
+  if (!key) return false;
+  if (
+    key.includes("placeholder") ||
+    key.includes("...") ||
+    key === "sk_test_" ||
+    key === "sk_live_" ||
+    key.length < 20
+  ) {
+    return false;
+  }
+  return key.startsWith("sk_") || key.startsWith("rk_");
 }
 
 export const stripe = new Stripe(stripeSecretKey, {
@@ -41,6 +52,14 @@ export async function createStripeCheckoutSession(params: {
 
   const cancelUrl = params.cancelUrl || params.returnUrl;
 
+  const sharedMetadata = {
+    sourceSite: params.sourceSite,
+    satelliteUserId: params.satelliteUserId,
+    type: params.type,
+    planId: params.planId || "",
+    ...params.metadata,
+  };
+
   const sessionParams: Stripe.Checkout.SessionCreateParams = {
     payment_method_types: ["card"],
     mode: isSubscription ? "subscription" : "payment",
@@ -49,13 +68,10 @@ export async function createStripeCheckoutSession(params: {
     customer: params.stripeCustomerId || undefined,
     success_url: successUrl,
     cancel_url: cancelUrl,
-    metadata: {
-      sourceSite: params.sourceSite,
-      satelliteUserId: params.satelliteUserId,
-      type: params.type,
-      planId: params.planId || "",
-      ...params.metadata,
-    },
+    metadata: sharedMetadata,
+    ...(isSubscription
+      ? { subscription_data: { metadata: sharedMetadata } }
+      : { payment_intent_data: { metadata: sharedMetadata } }),
     line_items: [
       isSubscription
         ? {

@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { verifyMonCashPayment } from "@/lib/moncash";
-import { dispatchWebhookToSatellite } from "@/lib/webhook-dispatcher";
+import {
+  buildStandardTransactionWebhookData,
+  completeTransactionAtomically,
+  dispatchWebhookToSatellite,
+} from "@/lib/webhook-dispatcher";
 import { settleInvoicePayment } from "@/lib/recurring";
 
 export async function POST(req: NextRequest) {
@@ -9,16 +13,18 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
 
     // Log inbound event
-    await prisma.webhookEvent.create({
-      data: {
-        direction: "INBOUND",
-        provider: "MONCASH",
-        eventType: "moncash.ipn",
-        payload: body,
-        status: "DELIVERED",
-        attempts: 1,
-      },
-    }).catch((e) => console.error("[MonCash Webhook] Failed to log event:", e));
+    await prisma.webhookEvent
+      .create({
+        data: {
+          direction: "INBOUND",
+          provider: "MONCASH",
+          eventType: "moncash.ipn",
+          payload: body,
+          status: "DELIVERED",
+          attempts: 1,
+        },
+      })
+      .catch((e) => console.error("[MonCash Webhook] Failed to log event:", e));
 
     const transactionId = body.transactionId || body.transaction_id || body.reference;
 
@@ -31,9 +37,13 @@ export async function POST(req: NextRequest) {
     try {
       verification = await verifyMonCashPayment(transactionId);
     } catch (verifyErr) {
-      console.warn("[MonCash Webhook] Direct verification failed, evaluating body params:", verifyErr);
+      console.warn(
+        "[MonCash Webhook] Direct verification failed, evaluating body params:",
+        verifyErr
+      );
       verification = {
-        status: body.status === "200" || body.status === "SUCCESS" ? "COMPLETED" : "FAILED",
+        status:
+          body.status === "200" || body.status === "SUCCESS" ? "COMPLETED" : "FAILED",
         amount: body.amount,
       };
     }
@@ -52,40 +62,58 @@ export async function POST(req: NextRequest) {
     if (transaction) {
       const isSuccess = verification.status === "COMPLETED";
 
-      const updated = await prisma.transaction.update({
-        where: { id: transaction.id },
-        data: {
-          status: isSuccess ? "COMPLETED" : "FAILED",
-        },
-      });
+      if (isSuccess) {
+        const { alreadyCompleted, transaction: updated } =
+          await completeTransactionAtomically({
+            transactionId: transaction.id,
+            extraPayhubMeta: {
+              moncashTransactionId: transactionId,
+            },
+          });
 
-      // Settle invoice if success
-      if (isSuccess && transaction.invoiceId) {
-        await settleInvoicePayment({
-          invoiceId: transaction.invoiceId,
-          provider: "MONCASH",
-          transactionId: updated.id,
-        }).catch((err) => console.error("[MonCash Webhook] Settle invoice error:", err));
+        if (!alreadyCompleted && updated) {
+          if (updated.invoiceId) {
+            await settleInvoicePayment({
+              invoiceId: updated.invoiceId,
+              provider: "MONCASH",
+              transactionId: updated.id,
+            }).catch((err) =>
+              console.error("[MonCash Webhook] Settle invoice error:", err)
+            );
+          }
+
+          await dispatchWebhookToSatellite({
+            eventType: "payment.completed",
+            sourceSite: updated.sourceSite,
+            targetWebhookUrl: updated.webhookUrl || null,
+            data: buildStandardTransactionWebhookData(updated, {
+              paymentMethod: "MONCASH",
+              status: "COMPLETED",
+              providerDetails: {
+                moncashTransactionId: transactionId,
+              },
+            }),
+          });
+        }
+      } else if (transaction.status !== "COMPLETED" && transaction.status !== "FAILED") {
+        const updated = await prisma.transaction.update({
+          where: { id: transaction.id },
+          data: { status: "FAILED" },
+        });
+
+        await dispatchWebhookToSatellite({
+          eventType: "payment.failed",
+          sourceSite: updated.sourceSite,
+          targetWebhookUrl: updated.webhookUrl || null,
+          data: buildStandardTransactionWebhookData(updated, {
+            paymentMethod: "MONCASH",
+            status: "FAILED",
+            providerDetails: {
+              moncashTransactionId: transactionId,
+            },
+          }),
+        });
       }
-
-      // Dispatch event to satellite
-      await dispatchWebhookToSatellite({
-        eventType: isSuccess ? "payment.completed" : "payment.failed",
-        sourceSite: transaction.sourceSite,
-        targetWebhookUrl: transaction.webhookUrl || null,
-        data: {
-          transactionId: updated.id,
-          satelliteUserId: transaction.satelliteUserId,
-          amount: Number(transaction.amount),
-          currency: transaction.currency,
-          status: updated.status,
-          provider: "MONCASH",
-          type: transaction.type,
-          metadata: {
-            moncashTransactionId: transactionId,
-          },
-        },
-      });
     }
 
     return NextResponse.json({ received: true });

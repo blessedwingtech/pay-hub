@@ -1,6 +1,6 @@
 // Types for Pay-Hub and Multi-tenant Satellites (Dynamic & Universal)
 
-export type KnownSatelliteSite = "MEMOTONIK" | "SHOPTONIK" | "ACADEMY" | "BWT" | "PRESSTONIK";
+export type KnownSatelliteSite = "BITTONIK" | "MEMOTONIK" | "SHOPTONIK" | "ACADEMY" | "BWT" | "PRESSTONIK";
 export type SatelliteSite = string;
 
 export type PaymentProvider = "STRIPE" | "PAYPAL" | "MONCASH";
@@ -69,8 +69,13 @@ export interface PayHubWebhookPayload {
     sellerId?: string;
     amount?: number;
     currency?: string;
+    settledAmount?: number;
+    settledCurrency?: string;
+    exchangeRate?: number;
     status: string;
     provider?: PaymentProvider | PayoutChannel | string;
+    paymentMethod?: PaymentProvider | PayoutChannel | string;
+    providerFee?: number | null;
     type?: TransactionType;
     planId?: string;
     payoutId?: string;
@@ -85,6 +90,9 @@ export interface PayHubWebhookPayload {
     nextDueDate?: string;
     paidAt?: string;
     reason?: string;
+    refundId?: string;
+    disputeId?: string;
+    disputeStatus?: string;
     metadata?: Record<string, any>;
     [key: string]: any;
   };
@@ -105,6 +113,14 @@ export interface SatelliteConfig {
  * Built-in presets for standard BitTonik ecosystem applications.
  */
 export const SATELLITE_CONFIGS: Record<string, SatelliteConfig> = {
+  BITTONIK: {
+    name: "BITTONIK",
+    displayName: "BitTonik",
+    description: "Plateforme centrale BitTonik — Concours, Créateurs & Écosystème Digital",
+    accentColor: "#2563eb",
+    logoText: "BT",
+    webhookUrlEnv: "BITTONIK_WEBHOOK_URL",
+  },
   MEMOTONIK: {
     name: "MEMOTONIK",
     displayName: "MemoTonik",
