@@ -113,6 +113,7 @@ export default function RecurringServicesPage() {
   const [contracts, setContracts] = useState<Contract[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [filterStatus, setFilterStatus] = useState<string>("ALL");
   const [activeTab, setActiveTab] = useState<"contracts" | "invoices" | "currency" | "emails">("contracts");
@@ -520,20 +521,80 @@ export default function RecurringServicesPage() {
     }
   };
 
-  const fetchData = async () => {
+  const safeFetchJson = async (url: string, init?: RequestInit) => {
+    const res = await fetch(url, init);
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      throw new Error(
+        res.status === 502 || res.status === 503 || res.status === 504
+          ? `Serveur en cours de redémarrage (HTTP ${res.status})`
+          : `Réponse inattendue du serveur sur ${url} (HTTP ${res.status})`
+      );
+    }
+    return { status: res.status, ok: res.ok, data: json };
+  };
+
+  const fetchData = async (isAutoRetry = false) => {
     setLoading(true);
+    if (!isAutoRetry) setLoadError(null);
+
     try {
       const headers = getAuthHeaders();
-      const [resContracts, resInvoices] = await Promise.all([
-        fetch("/api/recurring/services", { headers }).then((r) => r.json()),
-        fetch("/api/recurring/invoices", { headers }).then((r) => r.json()),
+      const [contractsRes, invoicesRes] = await Promise.allSettled([
+        safeFetchJson("/api/recurring/services", { headers, cache: "no-store" }),
+        safeFetchJson("/api/recurring/invoices", { headers, cache: "no-store" }),
+        fetchCurrencyData(),
+        fetchEmailConfigData(),
       ]);
 
-      if (resContracts.success) setContracts(resContracts.contracts || []);
-      if (resInvoices.success) setInvoices(resInvoices.invoices || []);
-      await Promise.all([fetchCurrencyData(), fetchEmailConfigData()]);
-    } catch (err) {
+      const errors: string[] = [];
+      let shouldAutoRetry = false;
+
+      if (contractsRes.status === "fulfilled") {
+        const { status, data } = contractsRes.value;
+        if (status === 401) {
+          setIsAuthenticated(false);
+          return;
+        }
+        if (data?.success) {
+          setContracts(data.contracts || []);
+        } else {
+          errors.push(data?.error || `Erreur contrats (HTTP ${status})`);
+          if (status >= 500) shouldAutoRetry = true;
+        }
+      } else {
+        errors.push(contractsRes.reason?.message || "Impossible de charger les contrats");
+        shouldAutoRetry = true;
+      }
+
+      if (invoicesRes.status === "fulfilled") {
+        const { status, data } = invoicesRes.value;
+        if (data?.success) {
+          setInvoices(data.invoices || []);
+        } else if (status !== 401) {
+          errors.push(data?.error || `Erreur factures (HTTP ${status})`);
+        }
+      } else {
+        errors.push(invoicesRes.reason?.message || "Impossible de charger les factures");
+        shouldAutoRetry = true;
+      }
+
+      if (errors.length > 0) {
+        setLoadError(errors[0]);
+        if (shouldAutoRetry && !isAutoRetry) {
+          setTimeout(() => {
+            fetchData(true);
+          }, 2500);
+        }
+      } else {
+        setLoadError(null);
+      }
+    } catch (err: any) {
       console.error("Failed to load recurring services:", err);
+      setLoadError(err?.message || "Erreur lors du chargement des données.");
     } finally {
       setLoading(false);
     }
@@ -860,6 +921,17 @@ export default function RecurringServicesPage() {
     return matchesSearch && matchesStatus;
   });
 
+  if (isAuthenticated === null) {
+    return (
+      <div className="flex-1 flex items-center justify-center p-16 min-h-[70vh]">
+        <div className="text-center space-y-3">
+          <div className="w-10 h-10 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mx-auto"></div>
+          <p className="text-xs text-slate-400">Connexion sécurisée à l&apos;administration Pay-Hub...</p>
+        </div>
+      </div>
+    );
+  }
+
   // Lock Screen if not authenticated
   if (isAuthenticated === false) {
     return (
@@ -948,7 +1020,7 @@ export default function RecurringServicesPage() {
 
         <div className="flex items-center gap-3">
           <button
-            onClick={fetchData}
+            onClick={() => fetchData(false)}
             disabled={loading}
             className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:bg-slate-800 transition"
             title="Rafraîchir"
@@ -971,6 +1043,24 @@ export default function RecurringServicesPage() {
           </button>
         </div>
       </div>
+
+      {loadError && (
+        <div className="p-4 rounded-2xl bg-rose-950/70 border border-rose-700/60 text-rose-200 text-xs flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>
+              <strong>Diagnostic API :</strong> {loadError}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => fetchData(false)}
+            className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold transition"
+          >
+            Réessayer maintenant
+          </button>
+        </div>
+      )}
 
       {/* KPI Stats */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
