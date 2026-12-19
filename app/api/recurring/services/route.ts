@@ -5,10 +5,12 @@ import {
   updateRecurringContract,
   deleteRecurringContract,
   buildInvoiceCheckoutUrl,
-  generateWhatsAppReminderUrl,
   buildClientNotificationMessage,
+  getContractReminderDaysBefore,
+  runRenewalsAndRemindersCheck,
 } from "@/lib/recurring";
-import { BillingCycle, PaymentProvider, RecurringContractStatus } from "@/lib/types";
+import { getEmailConfig } from "@/lib/mailer";
+import { BillingCycle, PaymentProvider } from "@/lib/types";
 import { verifyAdminAuth } from "@/lib/auth";
 
 export async function GET(req: NextRequest) {
@@ -24,33 +26,39 @@ export async function GET(req: NextRequest) {
     const status = (searchParams.get("status") as any) || undefined;
     const search = searchParams.get("search") || undefined;
 
-    const contracts = await prisma.recurringContract.findMany({
-      where: {
-        ...(sourceSite ? { sourceSite: sourceSite.toUpperCase() } : {}),
-        ...(status ? { status } : {}),
-        ...(search
-          ? {
-              OR: [
-                { clientName: { contains: search, mode: "insensitive" } },
-                { clientEmail: { contains: search, mode: "insensitive" } },
-                { serviceName: { contains: search, mode: "insensitive" } },
-                { contractNumber: { contains: search, mode: "insensitive" } },
-              ],
-            }
-          : {}),
-      },
-      include: {
-        invoices: {
-          orderBy: { createdAt: "desc" },
-          take: 5,
+    const [contracts, emailCfg] = await Promise.all([
+      prisma.recurringContract.findMany({
+        where: {
+          ...(sourceSite ? { sourceSite: sourceSite.toUpperCase() } : {}),
+          ...(status ? { status } : {}),
+          ...(search
+            ? {
+                OR: [
+                  { clientName: { contains: search, mode: "insensitive" } },
+                  { clientEmail: { contains: search, mode: "insensitive" } },
+                  { serviceName: { contains: search, mode: "insensitive" } },
+                  { contractNumber: { contains: search, mode: "insensitive" } },
+                ],
+              }
+            : {}),
         },
-      },
-      orderBy: { nextDueDate: "asc" },
-    });
+        include: {
+          invoices: {
+            orderBy: { createdAt: "desc" },
+            take: 5,
+          },
+        },
+        orderBy: { nextDueDate: "asc" },
+      }),
+      getEmailConfig(),
+    ]);
 
-    // Enrich contracts with latest unpaid invoice & pre-generated notifications
     const enriched = contracts.map((contract) => {
       const latestUnpaidInvoice = contract.invoices.find((inv) => inv.status === "UNPAID");
+      const reminderDaysBefore = getContractReminderDaysBefore(
+        contract,
+        emailCfg.defaultReminderDaysBefore || 5
+      );
 
       let whatsappUrl = "";
       let paymentUrl = "";
@@ -78,6 +86,7 @@ export async function GET(req: NextRequest) {
           currency: latestUnpaidInvoice.currency,
           startDate: contract.startDate,
           dueDate: latestUnpaidInvoice.dueDate,
+          gracePeriodDays: contract.gracePeriodDays,
           invoiceNumber: latestUnpaidInvoice.invoiceNumber,
           paymentUrl,
         };
@@ -97,6 +106,11 @@ export async function GET(req: NextRequest) {
           messageType: "GRACE_PERIOD",
         });
 
+        const serviceSuspendedNotif = buildClientNotificationMessage({
+          ...notifBase,
+          messageType: "SERVICE_SUSPENDED",
+        });
+
         const paymentConfirmationNotif = buildClientNotificationMessage({
           ...notifBase,
           dueDate: contract.nextDueDate,
@@ -108,18 +122,22 @@ export async function GET(req: NextRequest) {
           serviceStart: serviceStartNotif,
           renewalDue: renewalDueNotif,
           gracePeriod: gracePeriodNotif,
+          serviceSuspended: serviceSuspendedNotif,
           paymentConfirmation: paymentConfirmationNotif,
         };
 
         whatsappUrl =
           contract.status === "GRACE_PERIOD"
             ? gracePeriodNotif.whatsappUrl
+            : contract.status === "SUSPENDED"
+            ? serviceSuspendedNotif.whatsappUrl
             : renewalDueNotif.whatsappUrl;
       }
 
       return {
         ...contract,
         amount: Number(contract.amount),
+        reminderDaysBefore,
         latestUnpaidInvoice: latestUnpaidInvoice
           ? {
               ...latestUnpaidInvoice,
@@ -168,6 +186,8 @@ export async function POST(req: NextRequest) {
       startDate,
       firstDueDate,
       gracePeriodDays = 3,
+      reminderDaysBefore,
+      sendWelcomeEmail = true,
       autoDebit = false,
       preferredProvider,
       webhookUrl,
@@ -187,6 +207,8 @@ export async function POST(req: NextRequest) {
       startDate?: string;
       firstDueDate?: string;
       gracePeriodDays?: number;
+      reminderDaysBefore?: number;
+      sendWelcomeEmail?: boolean;
       autoDebit?: boolean;
       preferredProvider?: PaymentProvider;
       webhookUrl?: string;
@@ -195,7 +217,10 @@ export async function POST(req: NextRequest) {
 
     if (!serviceName || !sourceSite || !clientName || !clientEmail || !amount) {
       return NextResponse.json(
-        { error: "Champs requis manquants: serviceName, sourceSite, clientName, clientEmail, amount" },
+        {
+          error:
+            "Champs requis manquants: serviceName, sourceSite, clientName, clientEmail, amount",
+        },
         { status: 400 }
       );
     }
@@ -219,7 +244,10 @@ export async function POST(req: NextRequest) {
       customDays,
       startDate: startDate ? new Date(startDate) : undefined,
       firstDueDate: firstDueDate ? new Date(firstDueDate) : undefined,
-      gracePeriodDays,
+      gracePeriodDays: Number(gracePeriodDays) ?? 3,
+      reminderDaysBefore:
+        reminderDaysBefore !== undefined ? Number(reminderDaysBefore) : undefined,
+      sendWelcomeEmail,
       autoDebit,
       preferredProvider,
       webhookUrl,
@@ -252,7 +280,10 @@ export async function PATCH(req: NextRequest) {
     const { id, ...data } = body;
 
     if (!id) {
-      return NextResponse.json({ error: "L'identifiant du contrat est requis." }, { status: 400 });
+      return NextResponse.json(
+        { error: "L'identifiant du contrat est requis." },
+        { status: 400 }
+      );
     }
 
     const updated = await updateRecurringContract(id, {
@@ -267,8 +298,22 @@ export async function PATCH(req: NextRequest) {
       clientPhone: data.clientPhone,
       nextDueDate: data.nextDueDate ? new Date(data.nextDueDate) : undefined,
       status: data.status,
-      gracePeriodDays: data.gracePeriodDays ? parseInt(String(data.gracePeriodDays), 10) : undefined,
+      gracePeriodDays:
+        data.gracePeriodDays !== undefined
+          ? parseInt(String(data.gracePeriodDays), 10)
+          : undefined,
+      reminderDaysBefore:
+        data.reminderDaysBefore !== undefined
+          ? parseInt(String(data.reminderDaysBefore), 10)
+          : undefined,
     });
+
+    // Trigger non-blocking evaluation if due date or reminder lead days changed
+    if (data.nextDueDate || data.reminderDaysBefore !== undefined) {
+      runRenewalsAndRemindersCheck().catch((e) =>
+        console.warn("[PATCH contract] Background check warning:", e)
+      );
+    }
 
     return NextResponse.json({
       success: true,
@@ -296,14 +341,17 @@ export async function DELETE(req: NextRequest) {
     const id = searchParams.get("id");
 
     if (!id) {
-      return NextResponse.json({ error: "L'identifiant du contrat est requis." }, { status: 400 });
+      return NextResponse.json(
+        { error: "L'identifiant du contrat est requis." },
+        { status: 400 }
+      );
     }
 
     await deleteRecurringContract(id);
 
     return NextResponse.json({
       success: true,
-      message: "Contrat et factures associées supprimés avec succès.",
+      message: "Contrat supprimé avec succès",
     });
   } catch (error: any) {
     console.error("[API recurring/services DELETE] Error:", error);

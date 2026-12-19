@@ -60,6 +60,7 @@ interface Contract {
   nextDueDate: string;
   status: "ACTIVE" | "PENDING_RENEWAL" | "GRACE_PERIOD" | "SUSPENDED" | "CANCELLED";
   gracePeriodDays: number;
+  reminderDaysBefore?: number;
   latestUnpaidInvoice?: {
     id: string;
     invoiceNumber: string;
@@ -114,8 +115,42 @@ export default function RecurringServicesPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [filterStatus, setFilterStatus] = useState<string>("ALL");
-  const [activeTab, setActiveTab] = useState<"contracts" | "invoices" | "currency">("contracts");
+  const [activeTab, setActiveTab] = useState<"contracts" | "invoices" | "currency" | "emails">("contracts");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Email & Automatic Reminders State
+  const [emailConfig, setEmailConfig] = useState<any>({
+    enabled: true,
+    fromName: "BitTonik Pay-Hub / BWT",
+    fromEmail: "billing@bittonik.com",
+    replyToEmail: "",
+    bccAdminEmail: "",
+    defaultReminderDaysBefore: 5,
+    autoSendServiceStart: true,
+    autoSendRenewalReminder: true,
+    autoSendGraceReminder: true,
+    autoSendSuspensionNotice: true,
+    autoSendPaymentReceipt: true,
+    primaryEnabled: true,
+    primaryHost: "mail.bittonik.com",
+    primaryPort: 587,
+    primarySecure: false,
+    primaryUser: "",
+    primaryPass: "",
+    primaryAllowSelfSigned: true,
+    gmailEnabled: true,
+    gmailUser: "",
+    gmailAppPassword: "",
+    isReadyToSend: false,
+  });
+  const [schedulerState, setSchedulerState] = useState<any>(null);
+  const [emailSaving, setEmailSaving] = useState(false);
+  const [emailTesting, setEmailTesting] = useState(false);
+  const [runningCronNow, setRunningCronNow] = useState(false);
+  const [testEmailTarget, setTestEmailTarget] = useState("");
+  const [emailFeedback, setEmailFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [sendingDirectEmail, setSendingDirectEmail] = useState(false);
+  const [directEmailStatus, setDirectEmailStatus] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   // Currency Management State
   const [currencyData, setCurrencyData] = useState<{
@@ -156,7 +191,9 @@ export default function RecurringServicesPage() {
     billingCycle: "MONTHLY",
     startDate: new Date().toISOString().slice(0, 10),
     firstDueDate: new Date().toISOString().slice(0, 10),
+    reminderDaysBefore: "5",
     gracePeriodDays: "3",
+    sendWelcomeEmail: true,
   });
 
   // Modal State: Edit Contract
@@ -172,6 +209,7 @@ export default function RecurringServicesPage() {
     billingCycle: "MONTHLY",
     nextDueDate: "",
     status: "ACTIVE",
+    reminderDaysBefore: "5",
     gracePeriodDays: "3",
   });
   const [updating, setUpdating] = useState(false);
@@ -344,6 +382,144 @@ export default function RecurringServicesPage() {
     }
   };
 
+  const fetchEmailConfigData = async () => {
+    try {
+      const res = await fetch("/api/admin/email", { headers: getAuthHeaders() }).then((r) =>
+        r.json()
+      );
+      if (res.success && res.config) {
+        setEmailConfig(res.config);
+        setSchedulerState(res.scheduler || null);
+      }
+    } catch (err) {
+      console.error("Failed to load email settings:", err);
+    }
+  };
+
+  const saveEmailSettings = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setEmailSaving(true);
+    setEmailFeedback(null);
+    try {
+      const res = await fetch("/api/admin/email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ config: emailConfig }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Erreur lors de l'enregistrement SMTP");
+      }
+      setEmailConfig(data.config);
+      setEmailFeedback({ type: "success", text: data.message || "Paramètres SMTP enregistrés !" });
+    } catch (err: any) {
+      setEmailFeedback({ type: "error", text: err?.message || "Erreur réseau" });
+    } finally {
+      setEmailSaving(false);
+    }
+  };
+
+  const handleSendTestEmail = async (forceTransport: "AUTO" | "PRIMARY" | "GMAIL" = "AUTO") => {
+    if (!testEmailTarget.trim()) {
+      setEmailFeedback({ type: "error", text: "Veuillez saisir une adresse email destinataire pour le test." });
+      return;
+    }
+    setEmailTesting(true);
+    setEmailFeedback(null);
+    try {
+      // Save latest unsaved inputs first so testing uses what's on screen
+      await fetch("/api/admin/email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ config: emailConfig }),
+      });
+
+      const res = await fetch("/api/admin/email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({
+          action: "test",
+          testEmail: testEmailTarget.trim(),
+          forceTransport,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Échec du test SMTP");
+      }
+      await fetchEmailConfigData();
+      setEmailFeedback({ type: "success", text: data.message });
+    } catch (err: any) {
+      setEmailFeedback({ type: "error", text: err?.message || "Échec du test SMTP" });
+    } finally {
+      setEmailTesting(false);
+    }
+  };
+
+  const handleRunCronCheckNow = async () => {
+    setRunningCronNow(true);
+    setEmailFeedback(null);
+    try {
+      const res = await fetch("/api/admin/email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ action: "run_check" }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Erreur lors de la vérification");
+      }
+      setSchedulerState(data.scheduler || null);
+      const s = data.summary || {};
+      const errNote =
+        Array.isArray(s.emailErrors) && s.emailErrors.length > 0
+          ? ` | Erreurs SMTP : ${s.emailErrors.join("; ")}`
+          : "";
+      setEmailFeedback({
+        type: Array.isArray(s.emailErrors) && s.emailErrors.length > 0 ? "error" : "success",
+        text: `Vérification terminée : ${s.checkedContracts ?? 0} contrat(s) analysé(s), ${
+          s.renewalEmailsSent ?? 0
+        } préavis J-X envoyé(s), ${s.graceEmailsSent ?? 0} rappel(s) de grâce envoyé(s), ${
+          s.suspensionEmailsSent ?? 0
+        } avis de suspension envoyé(s)${errNote}.`,
+      });
+      await fetchData();
+    } catch (err: any) {
+      setEmailFeedback({ type: "error", text: err?.message || "Erreur lors de la vérification" });
+    } finally {
+      setRunningCronNow(false);
+    }
+  };
+
+  const handleSendDirectClientEmail = async (invoiceId: string) => {
+    setSendingDirectEmail(true);
+    setDirectEmailStatus(null);
+    try {
+      const res = await fetch("/api/recurring/reminders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({
+          invoiceId,
+          channel: "EMAIL",
+          messageType: commType,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Échec de l'envoi d'email");
+      }
+      setDirectEmailStatus({ type: "success", text: data.message });
+      fetchData();
+    } catch (err: any) {
+      setDirectEmailStatus({
+        type: "error",
+        text: err?.message || "Impossible d'envoyer l'email.",
+      });
+    } finally {
+      setSendingDirectEmail(false);
+    }
+  };
+
   const fetchData = async () => {
     setLoading(true);
     try {
@@ -355,7 +531,7 @@ export default function RecurringServicesPage() {
 
       if (resContracts.success) setContracts(resContracts.contracts || []);
       if (resInvoices.success) setInvoices(resInvoices.invoices || []);
-      await fetchCurrencyData();
+      await Promise.all([fetchCurrencyData(), fetchEmailConfigData()]);
     } catch (err) {
       console.error("Failed to load recurring services:", err);
     } finally {
@@ -393,7 +569,8 @@ export default function RecurringServicesPage() {
         body: JSON.stringify({
           ...formData,
           amount: parseFloat(formData.amount),
-          gracePeriodDays: parseInt(formData.gracePeriodDays, 10),
+          reminderDaysBefore: parseInt(formData.reminderDaysBefore, 10) || 5,
+          gracePeriodDays: parseInt(formData.gracePeriodDays, 10) || 3,
         }),
       });
 
@@ -415,7 +592,9 @@ export default function RecurringServicesPage() {
         billingCycle: "MONTHLY",
         startDate: new Date().toISOString().slice(0, 10),
         firstDueDate: new Date().toISOString().slice(0, 10),
+        reminderDaysBefore: String(emailConfig?.defaultReminderDaysBefore || 5),
         gracePeriodDays: "3",
+        sendWelcomeEmail: true,
       });
       fetchData();
     } catch (err: any) {
@@ -439,7 +618,8 @@ export default function RecurringServicesPage() {
       billingCycle: contract.billingCycle,
       nextDueDate: contract.nextDueDate ? contract.nextDueDate.slice(0, 10) : "",
       status: contract.status,
-      gracePeriodDays: String(contract.gracePeriodDays || 3),
+      reminderDaysBefore: String(contract.reminderDaysBefore || emailConfig?.defaultReminderDaysBefore || 5),
+      gracePeriodDays: String(contract.gracePeriodDays ?? 3),
     });
   };
 
@@ -465,7 +645,8 @@ export default function RecurringServicesPage() {
           billingCycle: editFormData.billingCycle,
           nextDueDate: editFormData.nextDueDate,
           status: editFormData.status,
-          gracePeriodDays: parseInt(editFormData.gracePeriodDays, 10),
+          reminderDaysBefore: parseInt(editFormData.reminderDaysBefore, 10) || 5,
+          gracePeriodDays: parseInt(editFormData.gracePeriodDays, 10) || 3,
         }),
       });
 
@@ -579,6 +760,7 @@ export default function RecurringServicesPage() {
       handleGenerateInvoice(contract.id);
       return;
     }
+    setDirectEmailStatus(null);
     setCommModalData({
       contract,
       invoice: targetInvoice,
@@ -589,6 +771,8 @@ export default function RecurringServicesPage() {
           ? "paymentConfirmation"
           : contract.status === "GRACE_PERIOD"
           ? "gracePeriod"
+          : contract.status === "PENDING_RENEWAL"
+          ? "renewalDue"
           : "serviceStart")
     );
   };
@@ -817,10 +1001,10 @@ export default function RecurringServicesPage() {
 
       {/* Navigation Tabs & Search Controls */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
-        <div className="flex p-1 rounded-2xl bg-slate-900 border border-slate-800 w-full sm:w-auto">
+        <div className="flex flex-wrap p-1 rounded-2xl bg-slate-900 border border-slate-800 w-full sm:w-auto gap-1">
           <button
             onClick={() => setActiveTab("contracts")}
-            className={`px-5 py-2 rounded-xl text-sm font-semibold transition ${
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${
               activeTab === "contracts"
                 ? "bg-blue-600 text-white shadow-md shadow-blue-500/20"
                 : "text-slate-400 hover:text-white"
@@ -830,7 +1014,7 @@ export default function RecurringServicesPage() {
           </button>
           <button
             onClick={() => setActiveTab("invoices")}
-            className={`px-5 py-2 rounded-xl text-sm font-semibold transition ${
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${
               activeTab === "invoices"
                 ? "bg-blue-600 text-white shadow-md shadow-blue-500/20"
                 : "text-slate-400 hover:text-white"
@@ -840,7 +1024,7 @@ export default function RecurringServicesPage() {
           </button>
           <button
             onClick={() => setActiveTab("currency")}
-            className={`px-5 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
               activeTab === "currency"
                 ? "bg-amber-600 text-white shadow-md shadow-amber-500/20"
                 : "text-slate-400 hover:text-amber-400"
@@ -857,10 +1041,30 @@ export default function RecurringServicesPage() {
               </span>
             ) : null}
           </button>
+          <button
+            onClick={() => setActiveTab("emails")}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
+              activeTab === "emails"
+                ? "bg-emerald-600 text-white shadow-md shadow-emerald-500/20"
+                : "text-slate-400 hover:text-emerald-400"
+            }`}
+          >
+            <Mail className="w-4 h-4" />
+            <span>Emails & Rappels Auto</span>
+            {emailConfig?.isReadyToSend ? (
+              <span className="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded-full bg-emerald-400/20 text-emerald-300 border border-emerald-400/30">
+                Actif
+              </span>
+            ) : (
+              <span className="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                À configurer
+              </span>
+            )}
+          </button>
         </div>
 
         <div className="flex items-center gap-3 w-full sm:w-auto">
-          {activeTab !== "currency" ? (
+          {activeTab === "contracts" || activeTab === "invoices" ? (
             <>
               <div className="relative flex-1 sm:w-64">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
@@ -963,11 +1167,16 @@ export default function RecurringServicesPage() {
                       </td>
 
                       <td className="py-4 px-4 font-mono text-xs">
-                        {new Intl.DateTimeFormat("fr-FR", {
-                          day: "numeric",
-                          month: "short",
-                          year: "numeric",
-                        }).format(new Date(contract.nextDueDate))}
+                        <div className="text-white font-semibold">
+                          {new Intl.DateTimeFormat("fr-FR", {
+                            day: "numeric",
+                            month: "short",
+                            year: "numeric",
+                          }).format(new Date(contract.nextDueDate))}
+                        </div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">
+                          Rappel J-{contract.reminderDaysBefore || emailConfig?.defaultReminderDaysBefore || 5} • Grâce {contract.gracePeriodDays}j
+                        </div>
                       </td>
 
                       <td className="py-4 px-4">{getStatusBadge(contract.status)}</td>
@@ -1504,6 +1713,438 @@ export default function RecurringServicesPage() {
         </div>
       )}
 
+      {/* Automatic Emails & Dual-SMTP Failover Configuration Tab */}
+      {activeTab === "emails" && (
+        <div className="space-y-6 animate-in fade-in duration-200">
+          {/* Header & Live Scheduler Status */}
+          <div className="glass-panel p-6 sm:p-8 rounded-3xl border border-slate-800 space-y-4 bg-gradient-to-r from-slate-900/90 via-slate-900/60 to-emerald-950/20">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2.5">
+                  <Mail className="w-6 h-6 text-emerald-400" />
+                  <h2 className="text-xl font-bold text-white">
+                    Moteur d&apos;Emails Automatiques & Bascule SMTP (Failover)
+                  </h2>
+                </div>
+                <p className="text-xs sm:text-sm text-slate-400">
+                  Expédition automatique via <strong>mail.bittonik.com</strong> en priorité avec bascule instantanée sur <strong>Gmail (App Password)</strong> en cas d&apos;indisponibilité. Le planificateur intégré vérifie vos échéances 24h/24 toutes les 30 minutes.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleRunCronCheckNow}
+                disabled={runningCronNow}
+                className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-emerald-600 hover:bg-emerald-700 transition shadow-lg shadow-emerald-500/20 flex items-center gap-2 shrink-0 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${runningCronNow ? "animate-spin" : ""}`} />
+                <span>{runningCronNow ? "Analyse en cours..." : "⚡ Vérifier les échéances maintenant"}</span>
+              </button>
+            </div>
+
+            {schedulerState?.lastRunAt && (
+              <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Dernière vérification automatique :{" "}
+                  <strong className="text-emerald-400">
+                    {new Date(schedulerState.lastRunAt).toLocaleString("fr-FR")}
+                  </strong>
+                </span>
+                {schedulerState.summary && (
+                  <span className="text-slate-400 font-mono text-[11px]">
+                    Contrats: {schedulerState.summary.checkedContracts ?? 0} | Préavis J-X:{" "}
+                    {schedulerState.summary.renewalEmailsSent ?? 0} | Grâce:{" "}
+                    {schedulerState.summary.graceEmailsSent ?? 0} | Suspensions:{" "}
+                    {schedulerState.summary.suspensionEmailsSent ?? 0}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {emailFeedback && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs flex items-center gap-2 ${
+                  emailFeedback.type === "success"
+                    ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                    : "bg-rose-500/10 border-rose-500/30 text-rose-300"
+                }`}
+              >
+                {emailFeedback.type === "success" ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+                )}
+                <span>{emailFeedback.text}</span>
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={saveEmailSettings} className="space-y-6">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Card 1: Primary SMTP (mail.bittonik.com) */}
+              <div className="glass-panel p-6 rounded-3xl border border-slate-800 space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      1. Serveur SMTP Principal (mail.bittonik.com)
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Utilisé en priorité pour tous les envois officiels
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(emailConfig.primaryEnabled)}
+                      onChange={(e) =>
+                        setEmailConfig({ ...emailConfig, primaryEnabled: e.target.checked })
+                      }
+                      className="rounded border-slate-700 bg-slate-900 text-blue-600"
+                    />
+                    <span>Activer</span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="col-span-2">
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Hôte SMTP
+                    </label>
+                    <input
+                      type="text"
+                      value={emailConfig.primaryHost || ""}
+                      onChange={(e) =>
+                        setEmailConfig({ ...emailConfig, primaryHost: e.target.value })
+                      }
+                      placeholder="mail.bittonik.com"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Port (465 / 587)
+                    </label>
+                    <input
+                      type="number"
+                      value={emailConfig.primaryPort || 587}
+                      onChange={(e) => {
+                        const p = parseInt(e.target.value, 10) || 587;
+                        setEmailConfig({
+                          ...emailConfig,
+                          primaryPort: p,
+                          primarySecure: p === 465,
+                        });
+                      }}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Utilisateur SMTP
+                    </label>
+                    <input
+                      type="text"
+                      value={emailConfig.primaryUser || ""}
+                      onChange={(e) =>
+                        setEmailConfig({ ...emailConfig, primaryUser: e.target.value })
+                      }
+                      placeholder="billing@bittonik.com"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Mot de passe SMTP
+                    </label>
+                    <input
+                      type="password"
+                      value={emailConfig.primaryPass || ""}
+                      onChange={(e) =>
+                        setEmailConfig({ ...emailConfig, primaryPass: e.target.value })
+                      }
+                      placeholder="Mot de passe du compte mail"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-800/60">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Nom affiché de l&apos;expéditeur
+                    </label>
+                    <input
+                      type="text"
+                      value={emailConfig.fromName || ""}
+                      onChange={(e) =>
+                        setEmailConfig({ ...emailConfig, fromName: e.target.value })
+                      }
+                      placeholder="BitTonik Pay-Hub / BWT"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Email Expéditeur (From / Reply-To)
+                    </label>
+                    <input
+                      type="email"
+                      value={emailConfig.fromEmail || ""}
+                      onChange={(e) =>
+                        setEmailConfig({ ...emailConfig, fromEmail: e.target.value })
+                      }
+                      placeholder="billing@bittonik.com"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Card 2: Gmail App Password Fallback */}
+              <div className="glass-panel p-6 rounded-3xl border border-slate-800 space-y-4 flex flex-col justify-between">
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                    <div>
+                      <h3 className="text-sm font-bold text-white">
+                        2. Serveur de Secours Automatique (Gmail Fallback)
+                      </h3>
+                      <p className="text-[11px] text-slate-400">
+                        Prend immédiatement le relais si mail.bittonik.com est injoignable
+                      </p>
+                    </div>
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(emailConfig.gmailEnabled)}
+                        onChange={(e) =>
+                          setEmailConfig({ ...emailConfig, gmailEnabled: e.target.checked })
+                        }
+                        className="rounded border-slate-700 bg-slate-900 text-emerald-600"
+                      />
+                      <span>Activer</span>
+                    </label>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Adresse Gmail
+                    </label>
+                    <input
+                      type="email"
+                      value={emailConfig.gmailUser || ""}
+                      onChange={(e) =>
+                        setEmailConfig({ ...emailConfig, gmailUser: e.target.value })
+                      }
+                      placeholder="votre.adresse@gmail.com"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Mot de passe d&apos;application Gmail (16 caractères)
+                    </label>
+                    <input
+                      type="password"
+                      value={emailConfig.gmailAppPassword || ""}
+                      onChange={(e) =>
+                        setEmailConfig({ ...emailConfig, gmailAppPassword: e.target.value })
+                      }
+                      placeholder="xxxx xxxx xxxx xxxx"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-emerald-500"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Les espaces du mot de passe d&apos;application Google sont nettoyés automatiquement.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Copie cachée Admin (BCC optionnel pour suivre les envois)
+                    </label>
+                    <input
+                      type="email"
+                      value={emailConfig.bccAdminEmail || ""}
+                      onChange={(e) =>
+                        setEmailConfig({ ...emailConfig, bccAdminEmail: e.target.value })
+                      }
+                      placeholder="Optionnel : admin@bittonik.com"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Card 3: Lifecycle Automation Rules */}
+            <div className="glass-panel p-6 rounded-3xl border border-slate-800 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    3. Règles d&apos;Automatisation du Cycle de Facturation
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Protection anti-doublon intégrée : un client ne reçoit jamais deux fois le même rappel pour une même échéance.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-slate-300 font-semibold">Préavis par défaut :</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="60"
+                    value={emailConfig.defaultReminderDaysBefore ?? 5}
+                    onChange={(e) =>
+                      setEmailConfig({
+                        ...emailConfig,
+                        defaultReminderDaysBefore: parseInt(e.target.value, 10) || 5,
+                      })
+                    }
+                    className="w-16 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-bold text-center"
+                  />
+                  <span className="text-xs text-slate-400">jours avant</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                <label className="p-3.5 rounded-2xl bg-slate-900/70 border border-slate-800 flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(emailConfig.autoSendRenewalReminder)}
+                    onChange={(e) =>
+                      setEmailConfig({ ...emailConfig, autoSendRenewalReminder: e.target.checked })
+                    }
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <div className="font-bold text-white">Préavis avant échéance (J-X)</div>
+                    <div className="text-slate-400 text-[11px]">
+                      Envoie le rappel + lien 1-clic X jours avant la date limite (défaut: 5j)
+                    </div>
+                  </div>
+                </label>
+
+                <label className="p-3.5 rounded-2xl bg-slate-900/70 border border-slate-800 flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(emailConfig.autoSendGraceReminder)}
+                    onChange={(e) =>
+                      setEmailConfig({ ...emailConfig, autoSendGraceReminder: e.target.checked })
+                    }
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <div className="font-bold text-amber-300">Alerte Période de Grâce (Jour J)</div>
+                    <div className="text-slate-400 text-[11px]">
+                      Rappel urgent automatique dès que l&apos;échéance est dépassée
+                    </div>
+                  </div>
+                </label>
+
+                <label className="p-3.5 rounded-2xl bg-slate-900/70 border border-slate-800 flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(emailConfig.autoSendSuspensionNotice)}
+                    onChange={(e) =>
+                      setEmailConfig({ ...emailConfig, autoSendSuspensionNotice: e.target.checked })
+                    }
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <div className="font-bold text-rose-300">Avis de Suspension + Réactivation</div>
+                    <div className="text-slate-400 text-[11px]">
+                      Envoyé à l&apos;expiration des jours de grâce avec lien de réactivation
+                    </div>
+                  </div>
+                </label>
+
+                <label className="p-3.5 rounded-2xl bg-slate-900/70 border border-slate-800 flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(emailConfig.autoSendPaymentReceipt)}
+                    onChange={(e) =>
+                      setEmailConfig({ ...emailConfig, autoSendPaymentReceipt: e.target.checked })
+                    }
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <div className="font-bold text-emerald-300">Reçu Officiel dès Paiement</div>
+                    <div className="text-slate-400 text-[11px]">
+                      Envoyé automatiquement après paiement MonCash/Stripe/PayPal ou Encaisser
+                    </div>
+                  </div>
+                </label>
+
+                <label className="p-3.5 rounded-2xl bg-slate-900/70 border border-slate-800 flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(emailConfig.autoSendServiceStart)}
+                    onChange={(e) =>
+                      setEmailConfig({ ...emailConfig, autoSendServiceStart: e.target.checked })
+                    }
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <div className="font-bold text-blue-300">Activation Nouveau Contrat</div>
+                    <div className="text-slate-400 text-[11px]">
+                      Envoie la facture initiale à la création d&apos;un service
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-4 border-t border-slate-800">
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                  <input
+                    type="email"
+                    value={testEmailTarget}
+                    onChange={(e) => setTestEmailTarget(e.target.value)}
+                    placeholder="Email pour tester (ex: vous@gmail.com)"
+                    className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs w-60 focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={emailTesting}
+                    onClick={() => handleSendTestEmail("AUTO")}
+                    className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-700/50 text-xs font-semibold transition disabled:opacity-50"
+                  >
+                    {emailTesting ? "Test en cours..." : "Tester Auto"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={emailTesting}
+                    onClick={() => handleSendTestEmail("PRIMARY")}
+                    className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 text-xs transition disabled:opacity-50"
+                  >
+                    Tester Principal
+                  </button>
+                  <button
+                    type="button"
+                    disabled={emailTesting}
+                    onClick={() => handleSendTestEmail("GMAIL")}
+                    className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 text-xs transition disabled:opacity-50"
+                  >
+                    Tester Gmail
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={emailSaving}
+                  className="w-full sm:w-auto px-6 py-2.5 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700 transition shadow-lg shadow-blue-500/20 text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>{emailSaving ? "Enregistrement..." : "Enregistrer la Configuration Email"}</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Modal: Communication Client (WhatsApp, Email, Copie de message) */}
       {commModalData && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-200">
@@ -1701,6 +2342,23 @@ export default function RecurringServicesPage() {
                       </div>
                     </div>
 
+                    {directEmailStatus && (
+                      <div
+                        className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
+                          directEmailStatus.type === "success"
+                            ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                            : "bg-rose-500/10 border-rose-500/30 text-rose-300"
+                        }`}
+                      >
+                        {directEmailStatus.type === "success" ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                        ) : (
+                          <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+                        )}
+                        <span>{directEmailStatus.text}</span>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
                       <button
                         type="button"
@@ -1720,7 +2378,7 @@ export default function RecurringServicesPage() {
                         ) : (
                           <>
                             <Copy className="w-3.5 h-3.5" />
-                            <span>Copier l&apos;email</span>
+                            <span>Copier</span>
                           </>
                         )}
                       </button>
@@ -1728,12 +2386,26 @@ export default function RecurringServicesPage() {
                       {activeNotif?.mailtoUrl && (
                         <a
                           href={activeNotif.mailtoUrl}
-                          className="px-5 py-2.5 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700 transition shadow-lg shadow-blue-500/20 text-xs flex items-center gap-2"
+                          className="px-4 py-2.5 rounded-xl border border-slate-700 hover:bg-slate-800 text-slate-300 text-xs font-semibold flex items-center gap-2"
                         >
                           <Mail className="w-3.5 h-3.5" />
-                          <span>Ouvrir dans Messagerie</span>
+                          <span>Messagerie locale</span>
                         </a>
                       )}
+
+                      <button
+                        type="button"
+                        disabled={sendingDirectEmail}
+                        onClick={() => handleSendDirectClientEmail(commModalData.invoice.id)}
+                        className="px-5 py-2.5 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700 transition shadow-lg shadow-blue-500/20 text-xs flex items-center gap-2 disabled:opacity-50"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>
+                          {sendingDirectEmail
+                            ? "Envoi SMTP..."
+                            : "Envoyer via Pay-Hub"}
+                        </span>
+                      </button>
                     </div>
                   </div>
                 );
@@ -1870,7 +2542,7 @@ export default function RecurringServicesPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
                     Prochaine Échéance
@@ -1882,13 +2554,29 @@ export default function RecurringServicesPage() {
                     onChange={(e) =>
                       setEditFormData({ ...editFormData, nextDueDate: e.target.value })
                     }
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-400 mb-1">
+                    Rappel (Jours avant)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="60"
+                    value={editFormData.reminderDaysBefore}
+                    onChange={(e) =>
+                      setEditFormData({ ...editFormData, reminderDaysBefore: e.target.value })
+                    }
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-emerald-500"
                   />
                 </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Jours de Grâce
+                    Jours de Grâce (après)
                   </label>
                   <input
                     type="number"
@@ -1897,7 +2585,7 @@ export default function RecurringServicesPage() {
                     onChange={(e) =>
                       setEditFormData({ ...editFormData, gracePeriodDays: e.target.value })
                     }
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
                   />
                 </div>
               </div>
@@ -2158,6 +2846,40 @@ export default function RecurringServicesPage() {
                 </div>
               </div>
 
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-400 mb-1">
+                    Préavis Rappel Auto (Jours avant)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="60"
+                    value={formData.reminderDaysBefore}
+                    onChange={(e) =>
+                      setFormData({ ...formData, reminderDaysBefore: e.target.value })
+                    }
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">
+                    Jours de Grâce (après échéance)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="30"
+                    value={formData.gracePeriodDays}
+                    onChange={(e) =>
+                      setFormData({ ...formData, gracePeriodDays: e.target.value })
+                    }
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
               <div className="border-t border-slate-800/80 pt-4 space-y-3">
                 <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">
                   Informations du Client
@@ -2203,6 +2925,19 @@ export default function RecurringServicesPage() {
                     />
                   </div>
                 </div>
+                <label className="flex items-center gap-2 pt-1 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formData.sendWelcomeEmail}
+                    onChange={(e) =>
+                      setFormData({ ...formData, sendWelcomeEmail: e.target.checked })
+                    }
+                    className="rounded border-slate-700 bg-slate-900 text-blue-600"
+                  />
+                  <span>
+                    Envoyer immédiatement l&apos;email d&apos;activation &amp; la 1ère facture au client
+                  </span>
+                </label>
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-800">

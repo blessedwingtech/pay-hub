@@ -3,8 +3,23 @@ import { prisma } from "@/lib/prisma";
 import {
   buildInvoiceCheckoutUrl,
   generateWhatsAppReminderUrl,
+  NotificationMessageType,
+  sendInvoiceLifecycleEmail,
 } from "@/lib/recurring";
 import { verifyAdminAuth } from "@/lib/auth";
+
+const UI_COMM_TYPE_MAP: Record<string, NotificationMessageType> = {
+  serviceStart: "SERVICE_START",
+  renewalDue: "RENEWAL_DUE",
+  gracePeriod: "GRACE_PERIOD",
+  serviceSuspended: "SERVICE_SUSPENDED",
+  paymentConfirmation: "PAYMENT_CONFIRMATION",
+  SERVICE_START: "SERVICE_START",
+  RENEWAL_DUE: "RENEWAL_DUE",
+  GRACE_PERIOD: "GRACE_PERIOD",
+  SERVICE_SUSPENDED: "SERVICE_SUSPENDED",
+  PAYMENT_CONFIRMATION: "PAYMENT_CONFIRMATION",
+};
 
 export async function POST(req: NextRequest) {
   try {
@@ -16,9 +31,14 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { invoiceId, channel = "WHATSAPP" } = body as {
+    const {
+      invoiceId,
+      channel = "WHATSAPP",
+      messageType,
+    } = body as {
       invoiceId: string;
       channel?: "WHATSAPP" | "EMAIL";
+      messageType?: string;
     };
 
     if (!invoiceId) {
@@ -66,7 +86,6 @@ export async function POST(req: NextRequest) {
         isGracePeriod: invoice.status === "OVERDUE",
       });
 
-      // Increment click tracker
       await prisma.invoice.update({
         where: { id: invoice.id },
         data: {
@@ -84,20 +103,49 @@ export async function POST(req: NextRequest) {
     }
 
     if (channel === "EMAIL") {
-      // In production, can dispatch via Resend / SendGrid / NodeMailer
-      // Increment counter
-      await prisma.invoice.update({
-        where: { id: invoice.id },
-        data: {
-          reminderSentCount: { increment: 1 },
-          lastReminderAt: new Date(),
-        },
+      const resolvedType: NotificationMessageType =
+        (messageType && UI_COMM_TYPE_MAP[messageType]) ||
+        (invoice.status === "PAID"
+          ? "PAYMENT_CONFIRMATION"
+          : invoice.contract?.status === "GRACE_PERIOD"
+          ? "GRACE_PERIOD"
+          : invoice.contract?.status === "SUSPENDED"
+          ? "SERVICE_SUSPENDED"
+          : "RENEWAL_DUE");
+
+      const dueForDisplay =
+        resolvedType === "PAYMENT_CONFIRMATION"
+          ? invoice.contract?.nextDueDate || invoice.dueDate
+          : invoice.dueDate;
+
+      const emailResult = await sendInvoiceLifecycleEmail({
+        invoiceId: invoice.id,
+        messageType: resolvedType,
+        dueDateForDisplay: dueForDisplay,
+        provider: invoice.paymentProvider,
       });
+
+      if (!emailResult.sent) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: emailResult.error || "Échec de l'envoi d'email.",
+            notConfigured: emailResult.notConfigured,
+          },
+          { status: emailResult.notConfigured ? 503 : 502 }
+        );
+      }
+
+      const transportLabel =
+        emailResult.transportUsed === "PRIMARY_SMTP"
+          ? "Serveur Principal (mail.bittonik.com)"
+          : "Gmail SMTP (Fallback automatique)";
 
       return NextResponse.json({
         success: true,
         channel: "EMAIL",
-        message: `Rappel par email consigné pour ${invoice.clientEmail}`,
+        transportUsed: emailResult.transportUsed,
+        message: `Email envoyé avec succès à ${invoice.clientEmail} via ${transportLabel}.`,
       });
     }
 
