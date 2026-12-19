@@ -161,7 +161,7 @@ export function buildClientNotificationMessage(params: ClientNotificationData) {
   let emailHtml = "";
 
   if (type === "SERVICE_START") {
-    emailSubject = `[${params.sourceSite}] Activation de votre service ${params.serviceName} - Facture ${params.invoiceNumber}`;
+    emailSubject = `Facture ${params.invoiceNumber} - Activation du service ${params.serviceName} (${siteName})`;
     whatsappText =
       `*Bienvenue - Activation de Service*\n` +
       `*${siteName}*\n\n` +
@@ -208,16 +208,16 @@ export function buildClientNotificationMessage(params: ClientNotificationData) {
       amountFormatted,
       dateLabel: "Date d'échéance",
       dateValue: formattedDueDate,
-      ctaLabel: "Régler ma facture en ligne →",
+      ctaLabel: "Accéder à ma facture en ligne",
       ctaUrl: params.paymentUrl,
       footerNote:
         "Nous restons à votre entière disposition pour toute assistance technique ou administrative.",
     });
   } else if (type === "GRACE_PERIOD") {
     const graceDaysNote = params.gracePeriodDays
-      ? ` (${params.gracePeriodDays} jour${params.gracePeriodDays > 1 ? "s" : ""} de tolérance)`
+      ? ` (${params.gracePeriodDays} jour${params.gracePeriodDays > 1 ? "s" : ""} de délai supplémentaire)`
       : "";
-    emailSubject = `[URGENT] Échéance dépassée - Période de grâce Facture ${params.invoiceNumber} (${params.serviceName})`;
+    emailSubject = `Avis d'échéance - Facture ${params.invoiceNumber} (${params.serviceName})`;
     whatsappText =
       `*Rappel Urgent - Échéance Dépassée*\n` +
       `*${siteName}*\n\n` +
@@ -243,23 +243,23 @@ export function buildClientNotificationMessage(params: ClientNotificationData) {
 
     emailHtml = renderBillingHtmlEmail({
       sourceSite: params.sourceSite,
-      badgeLabel: "Urgent • Période de Grâce",
+      badgeLabel: "Période de Grâce",
       badgeColor: "#f59e0b",
-      headline: "Action requise : Échéance dépassée",
+      headline: "Avis d'échéance de votre facture",
       clientName: params.clientName,
-      introParagraph: `Votre facture concernant le service <strong>${params.serviceName}</strong> est arrivée à échéance le <strong>${formattedDueDate}</strong>. Votre service demeure temporairement actif en période de grâce${graceDaysNote} afin de vous permettre de régulariser sans coupure.`,
+      introParagraph: `Votre facture concernant le service <strong>${params.serviceName}</strong> est arrivée à échéance le <strong>${formattedDueDate}</strong>. Votre service demeure actif en période de grâce${graceDaysNote} afin de vous permettre d'effectuer le règlement sans interruption.`,
       serviceName: params.serviceName,
       invoiceNumber: params.invoiceNumber,
       amountFormatted,
-      dateLabel: "Échéance dépassée depuis le",
+      dateLabel: "Date d'échéance",
       dateValue: formattedDueDate,
-      ctaLabel: "Régulariser maintenant en 1 clic →",
+      ctaLabel: "Régler ma facture en ligne",
       ctaUrl: params.paymentUrl,
       footerNote:
-        "Si votre règlement vient d'être effectué, merci de ne pas tenir compte de cet avis automatique.",
+        "Si votre règlement a déjà été transmis, vous pouvez ignorer ce message.",
     });
   } else if (type === "SERVICE_SUSPENDED") {
-    emailSubject = `[IMPORTANT] Suspension temporaire du service ${params.serviceName} - Facture ${params.invoiceNumber}`;
+    emailSubject = `Information sur votre service ${params.serviceName} - Facture ${params.invoiceNumber}`;
     whatsappText =
       `*Avis de Suspension Temporaire - ${siteName}*\n\n` +
       `Bonjour *${params.clientName}*,\n\n` +
@@ -290,7 +290,7 @@ export function buildClientNotificationMessage(params: ClientNotificationData) {
       amountFormatted,
       dateLabel: "Échéance initiale",
       dateValue: formattedDueDate,
-      ctaLabel: "Régler et Réactiver mon service →",
+      ctaLabel: "Régler et réactiver mon service",
       ctaUrl: params.paymentUrl,
     });
   } else if (type === "PAYMENT_CONFIRMATION") {
@@ -303,7 +303,7 @@ export function buildClientNotificationMessage(params: ClientNotificationData) {
         ? "PayPal"
         : "Règlement direct certifié BWT";
 
-    emailSubject = `[${params.sourceSite}] Reçu de confirmation - Facture ${params.invoiceNumber} (${params.serviceName})`;
+    emailSubject = `Confirmation de paiement - Facture ${params.invoiceNumber} (${params.serviceName})`;
     whatsappText =
       `*Confirmation de Règlement - ${siteName}*\n\n` +
       `Bonjour *${params.clientName}*,\n\n` +
@@ -350,7 +350,7 @@ export function buildClientNotificationMessage(params: ClientNotificationData) {
     });
   } else {
     // RENEWAL_DUE (J - X advance reminder)
-    emailSubject = `[${params.sourceSite}] Rappel d'échéance à venir - ${params.serviceName} (Facture ${params.invoiceNumber})`;
+    emailSubject = `Avis de renouvellement - ${params.serviceName} (Facture ${params.invoiceNumber})`;
     whatsappText =
       `*Rappel de Renouvellement - ${siteName}*\n\n` +
       `Bonjour *${params.clientName}*,\n\n` +
@@ -389,7 +389,7 @@ export function buildClientNotificationMessage(params: ClientNotificationData) {
       amountFormatted,
       dateLabel: "Date d'échéance",
       dateValue: formattedDueDate,
-      ctaLabel: "Renouveler mon service maintenant →",
+      ctaLabel: "Consulter et régler ma facture",
       ctaUrl: params.paymentUrl,
       footerNote:
         "Si vous avez déjà programmé ou effectué votre règlement, veuillez ignorer cet avis.",
@@ -452,7 +452,9 @@ export function generateWhatsAppReminderUrl(params: {
 }
 
 /**
- * Builds the direct Pay-Hub checkout link for an invoice.
+ * Builds the clean, short, zero-query-param Pay-Hub invoice URL (e.g. https://pay.bittonik.com/pay/INV-2026-0002).
+ * Eliminates anti-phishing false positives in Gmail caused by embedding recipient email & dollar amounts in query params,
+ * and redirects through a tamper-proof server CheckoutSession.
  */
 export function buildInvoiceCheckoutUrl(params: {
   invoiceId: string;
@@ -468,27 +470,8 @@ export function buildInvoiceCheckoutUrl(params: {
   const appUrl = (
     process.env.NEXT_PUBLIC_APP_URL || "https://pay.bittonik.com"
   ).replace(/\/+$/, "");
-  const url = new URL(`${appUrl}/checkout`);
-
-  url.searchParams.set("invoice_id", params.invoiceId);
-  url.searchParams.set("invoice_num", params.invoiceNumber);
-  url.searchParams.set("user_id", `client_${params.clientEmail}`);
-  url.searchParams.set("email", params.clientEmail);
-  url.searchParams.set("full_name", params.clientName);
-  url.searchParams.set("amount", params.amount.toString());
-  url.searchParams.set("currency", params.currency.toUpperCase());
-  url.searchParams.set("source_site", params.sourceSite.toUpperCase());
-  url.searchParams.set("type", "SUBSCRIPTION");
-  url.searchParams.set(
-    "description",
-    `${params.serviceName} (Facture ${params.invoiceNumber})`
-  );
-  url.searchParams.set(
-    "return_url",
-    params.returnUrl || `${appUrl}/success?invoice_id=${params.invoiceId}`
-  );
-
-  return url.toString();
+  const ref = params.invoiceNumber || params.invoiceId;
+  return `${appUrl}/pay/${encodeURIComponent(ref)}`;
 }
 
 /**

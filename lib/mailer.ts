@@ -1,11 +1,15 @@
 import nodemailer from "nodemailer";
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { prisma } from "./prisma";
 import { resolveSatelliteConfig } from "./types";
 
+export type SmtpRoutingMode = "PRIMARY_FIRST" | "SMART_GMAIL" | "GMAIL_FIRST";
+
 export interface EmailSmtpConfig {
   enabled: boolean;
+  routingMode: SmtpRoutingMode;
   fromName: string;
   fromEmail: string;
   replyToEmail: string;
@@ -47,12 +51,13 @@ function getDefaultEmailConfig(): EmailSmtpConfig {
   const port = Number(process.env.SMTP_PORT) || 587;
   return {
     enabled: process.env.EMAIL_NOTIFICATIONS_ENABLED !== "false",
-    fromName: process.env.SMTP_FROM_NAME || "BitTonik Pay-Hub / BWT",
+    routingMode:
+      (process.env.SMTP_ROUTING_MODE as SmtpRoutingMode) || "PRIMARY_FIRST",
+    fromName: process.env.SMTP_FROM_NAME || "Blessed Wing Technology (BWT)",
     fromEmail:
       process.env.SMTP_FROM_EMAIL ||
       process.env.SMTP_USER ||
-      process.env.GMAIL_USER ||
-      "billing@bittonik.com",
+      "",
     replyToEmail: process.env.SMTP_REPLY_TO || "",
     bccAdminEmail: process.env.SMTP_BCC_ADMIN || "",
     defaultReminderDaysBefore: Number(process.env.DEFAULT_REMINDER_DAYS_BEFORE) || 5,
@@ -99,6 +104,7 @@ export async function getEmailConfig(): Promise<EmailSmtpConfig> {
         ...defaults,
         ...(setting.value as any),
       };
+      if (!merged.routingMode) merged.routingMode = "PRIMARY_FIRST";
       cachedEmailConfig = { config: merged, timestamp: now };
       return merged;
     }
@@ -110,6 +116,7 @@ export async function getEmailConfig(): Promise<EmailSmtpConfig> {
     if (fs.existsSync(EMAIL_CONFIG_FILE)) {
       const raw = JSON.parse(fs.readFileSync(EMAIL_CONFIG_FILE, "utf-8"));
       const merged: EmailSmtpConfig = { ...defaults, ...raw };
+      if (!merged.routingMode) merged.routingMode = "PRIMARY_FIRST";
       cachedEmailConfig = { config: merged, timestamp: now };
       return merged;
     }
@@ -168,9 +175,20 @@ export async function updateEmailConfig(
       ? Number(updates.primaryPort) || 587
       : current.primaryPort;
 
+  const validRoutingModes: SmtpRoutingMode[] = [
+    "PRIMARY_FIRST",
+    "SMART_GMAIL",
+    "GMAIL_FIRST",
+  ];
+  const nextRoutingMode: SmtpRoutingMode =
+    updates.routingMode && validRoutingModes.includes(updates.routingMode)
+      ? updates.routingMode
+      : current.routingMode || "PRIMARY_FIRST";
+
   const nextConfig: EmailSmtpConfig = {
     ...current,
     ...updates,
+    routingMode: nextRoutingMode,
     primaryPort: nextPort,
     primarySecure:
       updates.primarySecure !== undefined
@@ -180,7 +198,10 @@ export async function updateEmailConfig(
     gmailAppPassword: nextGmailPass,
     defaultReminderDaysBefore: Math.max(
       1,
-      Math.min(60, Number(updates.defaultReminderDaysBefore ?? current.defaultReminderDaysBefore) || 5)
+      Math.min(
+        60,
+        Number(updates.defaultReminderDaysBefore ?? current.defaultReminderDaysBefore) || 5
+      )
     ),
     updatedAt: new Date().toISOString(),
   };
@@ -226,9 +247,161 @@ export interface SendPayHubEmailResult {
   notConfigured?: boolean;
 }
 
+function extractEmailDomain(email: string, fallback = "bittonik.com"): string {
+  const parts = email.trim().split("@");
+  return parts.length === 2 && parts[1] ? parts[1].toLowerCase() : fallback;
+}
+
 /**
- * Dispatches an email using primary SMTP (`mail.bittonik.com`) first,
- * with automatic instant failover to Gmail App Password (`smtp.gmail.com`) on any error.
+ * Resolves the strictly DMARC-aligned From address for Primary SMTP (`mail.bittonik.com`).
+ * Prevents OpenDKIM / DMARC (`p=quarantine`, `t=s`) failures caused by an unverified placeholder `billing@bittonik.com`
+ * differing from the authenticated SASL mailbox `primaryUser`.
+ */
+export function resolveAlignedPrimaryFromEmail(cfg: EmailSmtpConfig): string {
+  const user = (cfg.primaryUser || "").trim();
+  const explicitFrom = (cfg.fromEmail || "").trim();
+
+  if (!explicitFrom) {
+    return user.includes("@") ? user : "contact@bittonik.com";
+  }
+
+  // If fromEmail was left on the old default placeholder `billing@bittonik.com` while primaryUser
+  // is a different real `@bittonik.com` mailbox, align strictly with primaryUser so OpenDKIM & Return-Path match 100%!
+  if (
+    user.includes("@") &&
+    explicitFrom.toLowerCase() === "billing@bittonik.com" &&
+    user.toLowerCase() !== "billing@bittonik.com"
+  ) {
+    return user;
+  }
+
+  // If primaryUser has a domain, ensure explicitFrom shares the same domain for strict DKIM `t=s` alignment
+  if (user.includes("@")) {
+    const userDomain = extractEmailDomain(user);
+    const fromDomain = extractEmailDomain(explicitFrom);
+    if (userDomain !== fromDomain) {
+      return user;
+    }
+  }
+
+  return explicitFrom;
+}
+
+async function attemptPrimarySmtpSend(
+  cfg: EmailSmtpConfig,
+  opts: {
+    recipient: string;
+    senderDisplayName: string;
+    bcc?: string;
+    subject: string;
+    text: string;
+    html?: string;
+  }
+): Promise<{ messageId: string }> {
+  const fromAddress = resolveAlignedPrimaryFromEmail(cfg);
+  const senderDomain = extractEmailDomain(fromAddress, "bittonik.com");
+  const ehloHostname = (() => {
+    try {
+      const u = new URL(process.env.NEXT_PUBLIC_APP_URL || "https://pay.bittonik.com");
+      return u.hostname && u.hostname.includes(".") ? u.hostname : `mail.${senderDomain}`;
+    } catch {
+      return `mail.${senderDomain}`;
+    }
+  })();
+
+  const primaryTransport = nodemailer.createTransport({
+    name: ehloHostname, // Prevents leaking Docker container ID in EHLO header!
+    host: cfg.primaryHost.trim(),
+    port: cfg.primaryPort || 587,
+    secure: cfg.primaryPort === 465 ? true : Boolean(cfg.primarySecure),
+    auth: {
+      user: cfg.primaryUser.trim(),
+      pass: cfg.primaryPass,
+    },
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 15_000,
+    tls: cfg.primaryAllowSelfSigned ? { rejectUnauthorized: false } : undefined,
+  });
+
+  // Explicit RFC-5322 Message-ID aligned with the exact sender domain (prevents @docker-container-id spam penalty)
+  const customMessageId = `<${crypto.randomUUID()}@${senderDomain}>`;
+  const cleanReplyTo = cfg.replyToEmail?.trim() || fromAddress;
+
+  const info = await primaryTransport.sendMail({
+    from: `"${opts.senderDisplayName}" <${fromAddress}>`,
+    to: opts.recipient,
+    replyTo: cleanReplyTo,
+    ...(opts.bcc ? { bcc: opts.bcc } : {}),
+    envelope: {
+      from: fromAddress,
+      to: opts.bcc ? [opts.recipient, opts.bcc] : [opts.recipient],
+    },
+    messageId: customMessageId,
+    subject: opts.subject,
+    text: opts.text,
+    ...(opts.html ? { html: opts.html } : {}),
+    headers: {
+      "X-Entity-Ref-ID": crypto.randomUUID(),
+    },
+  });
+
+  return { messageId: info.messageId || customMessageId };
+}
+
+async function attemptGmailSmtpSend(
+  cfg: EmailSmtpConfig,
+  opts: {
+    recipient: string;
+    senderDisplayName: string;
+    bcc?: string;
+    subject: string;
+    text: string;
+    html?: string;
+  }
+): Promise<{ messageId: string }> {
+  const cleanAppPassword = cfg.gmailAppPassword.replace(/\s+/g, "");
+  const gmailAddr = cfg.gmailUser.trim();
+  const gmailTransport = nodemailer.createTransport({
+    name: "pay.bittonik.com",
+    host: "smtp.gmail.com",
+    port: 465,
+    secure: true,
+    auth: {
+      user: gmailAddr,
+      pass: cleanAppPassword,
+    },
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 15_000,
+  });
+
+  const customMessageId = `<${crypto.randomUUID()}@gmail.com>`;
+  const realBittonikReply =
+    cfg.replyToEmail?.trim() ||
+    (cfg.primaryUser?.includes("@") ? cfg.primaryUser.trim() : "") ||
+    gmailAddr;
+
+  const info = await gmailTransport.sendMail({
+    from: `"${opts.senderDisplayName}" <${gmailAddr}>`,
+    to: opts.recipient,
+    replyTo: realBittonikReply,
+    ...(opts.bcc ? { bcc: opts.bcc } : {}),
+    messageId: customMessageId,
+    subject: opts.subject,
+    text: opts.text,
+    ...(opts.html ? { html: opts.html } : {}),
+    headers: {
+      "X-Entity-Ref-ID": crypto.randomUUID(),
+    },
+  });
+
+  return { messageId: info.messageId || customMessageId };
+}
+
+/**
+ * Dispatches an email using the configured routing strategy (`PRIMARY_FIRST`, `SMART_GMAIL`, or `GMAIL_FIRST`)
+ * with automatic instant cross-failover so delivery never drops.
  */
 export async function sendPayHubEmail(
   params: SendPayHubEmailParams
@@ -250,12 +423,18 @@ export async function sendPayHubEmail(
   const siteBrand = params.sourceSite
     ? resolveSatelliteConfig({ sourceSite: params.sourceSite }).displayName
     : "";
-  const senderDisplayName = siteBrand
-    ? `${siteBrand} via Pay-Hub`
-    : cfg.fromName || "BitTonik Pay-Hub";
+  // Clean sender display name without third-party "via ..." wording (prevents phishing/spoof heuristics)
+  const senderDisplayName = (
+    siteBrand ||
+    cfg.fromName ||
+    "Blessed Wing Technology"
+  ).replace(/["<>]/g, "").trim();
 
   const bcc =
-    !params.skipBcc && cfg.bccAdminEmail && cfg.bccAdminEmail.includes("@") && cfg.bccAdminEmail.toLowerCase() !== recipient.toLowerCase()
+    !params.skipBcc &&
+    cfg.bccAdminEmail &&
+    cfg.bccAdminEmail.includes("@") &&
+    cfg.bccAdminEmail.toLowerCase() !== recipient.toLowerCase()
       ? cfg.bccAdminEmail.trim()
       : undefined;
 
@@ -278,40 +457,74 @@ export async function sendPayHubEmail(
     };
   }
 
-  let primaryError: string | undefined = undefined;
+  const recipientDomain = extractEmailDomain(recipient);
+  const isGoogleRecipient =
+    recipientDomain === "gmail.com" || recipientDomain === "googlemail.com";
 
-  // 1. Attempt Primary SMTP (mail.bittonik.com)
+  // Determine preferred order
+  const preferGmailFirst =
+    params.forceTransport === "GMAIL" ||
+    (params.forceTransport !== "PRIMARY" &&
+      canTryGmail &&
+      (cfg.routingMode === "GMAIL_FIRST" ||
+        (cfg.routingMode === "SMART_GMAIL" && isGoogleRecipient)));
+
+  const sendOpts = {
+    recipient,
+    senderDisplayName,
+    bcc,
+    subject: params.subject,
+    text: params.text,
+    html: params.html,
+  };
+
+  if (preferGmailFirst) {
+    let gmailErrText: string | undefined;
+    if (canTryGmail) {
+      try {
+        const res = await attemptGmailSmtpSend(cfg, sendOpts);
+        return {
+          sent: true,
+          transportUsed: "GMAIL_FALLBACK",
+          messageId: res.messageId,
+        };
+      } catch (err: any) {
+        gmailErrText = err?.message || "Échec Gmail SMTP";
+        console.warn("[Mailer] Gmail preferred send failed, trying Primary SMTP:", gmailErrText);
+      }
+    }
+
+    if (canTryPrimary) {
+      try {
+        const res = await attemptPrimarySmtpSend(cfg, sendOpts);
+        return {
+          sent: true,
+          transportUsed: "PRIMARY_SMTP",
+          messageId: res.messageId,
+        };
+      } catch (pErr: any) {
+        const pMsg = pErr?.message || "Échec SMTP Principal";
+        return {
+          sent: false,
+          error: gmailErrText
+            ? `Gmail : ${gmailErrText} | Principal (${cfg.primaryHost}) : ${pMsg}`
+            : pMsg,
+        };
+      }
+    }
+
+    return { sent: false, error: gmailErrText || "Impossible d'envoyer via Gmail." };
+  }
+
+  // Standard Primary First -> Gmail Failover
+  let primaryError: string | undefined;
   if (canTryPrimary) {
     try {
-      const primaryTransport = nodemailer.createTransport({
-        host: cfg.primaryHost.trim(),
-        port: cfg.primaryPort || 587,
-        secure: cfg.primaryPort === 465 ? true : Boolean(cfg.primarySecure),
-        auth: {
-          user: cfg.primaryUser.trim(),
-          pass: cfg.primaryPass,
-        },
-        connectionTimeout: 10_000,
-        greetingTimeout: 10_000,
-        socketTimeout: 15_000,
-        tls: cfg.primaryAllowSelfSigned ? { rejectUnauthorized: false } : undefined,
-      });
-
-      const fromAddress = (cfg.fromEmail || cfg.primaryUser).trim();
-      const info = await primaryTransport.sendMail({
-        from: `"${senderDisplayName.replace(/"/g, "")}" <${fromAddress}>`,
-        to: recipient,
-        ...(cfg.replyToEmail ? { replyTo: cfg.replyToEmail.trim() } : {}),
-        ...(bcc ? { bcc } : {}),
-        subject: params.subject,
-        text: params.text,
-        ...(params.html ? { html: params.html } : {}),
-      });
-
+      const res = await attemptPrimarySmtpSend(cfg, sendOpts);
       return {
         sent: true,
         transportUsed: "PRIMARY_SMTP",
-        messageId: info.messageId,
+        messageId: res.messageId,
       };
     } catch (err: any) {
       primaryError = err?.message || "Échec connexion SMTP principal";
@@ -323,45 +536,17 @@ export async function sendPayHubEmail(
     }
   }
 
-  // 2. Automatic Failover to Gmail SMTP (App Password)
   if (canTryGmail) {
     try {
-      const cleanAppPassword = cfg.gmailAppPassword.replace(/\s+/g, "");
-      const gmailTransport = nodemailer.createTransport({
-        host: "smtp.gmail.com",
-        port: 465,
-        secure: true,
-        auth: {
-          user: cfg.gmailUser.trim(),
-          pass: cleanAppPassword,
-        },
-        connectionTimeout: 10_000,
-        greetingTimeout: 10_000,
-        socketTimeout: 15_000,
-      });
-
-      const preferredReplyTo =
-        cfg.replyToEmail?.trim() || cfg.fromEmail?.trim() || cfg.gmailUser.trim();
-
-      const info = await gmailTransport.sendMail({
-        from: `"${senderDisplayName.replace(/"/g, "")}" <${cfg.gmailUser.trim()}>`,
-        to: recipient,
-        replyTo: preferredReplyTo,
-        ...(bcc ? { bcc } : {}),
-        subject: params.subject,
-        text: params.text,
-        ...(params.html ? { html: params.html } : {}),
-      });
-
+      const res = await attemptGmailSmtpSend(cfg, sendOpts);
       return {
         sent: true,
         transportUsed: "GMAIL_FALLBACK",
-        messageId: info.messageId,
+        messageId: res.messageId,
         primaryError,
       };
     } catch (gmailErr: any) {
       const gmailMsg = gmailErr?.message || "Échec Gmail SMTP";
-      console.error("[Mailer] Gmail fallback also failed:", gmailMsg);
       return {
         sent: false,
         primaryError,
@@ -380,7 +565,8 @@ export async function sendPayHubEmail(
 }
 
 /**
- * Renders a clean, corporate HTML billing email compatible with Gmail, Outlook, and Apple Mail.
+ * Renders a high-deliverability, clean white corporate transactional HTML email
+ * modeled after Stripe/Google Workspace receipts to maximize Gmail Primary Inbox placement.
  */
 export function renderBillingHtmlEmail(params: {
   sourceSite: string;
@@ -399,29 +585,30 @@ export function renderBillingHtmlEmail(params: {
   footerNote?: string;
 }): string {
   const brand = resolveSatelliteConfig({ sourceSite: params.sourceSite });
-  const accent = brand.accentColor || "#2563eb";
+  const accent = "#1d4ed8";
 
   return `<!DOCTYPE html>
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${params.headline}</title>
 </head>
-<body style="margin:0;padding:0;background-color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#e2e8f0;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#0f172a;padding:32px 16px;">
+<body style="margin:0;padding:0;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1e293b;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8fafc;padding:28px 16px;">
     <tr>
       <td align="center">
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:580px;background-color:#1e293b;border:1px solid #334155;border-radius:18px;overflow:hidden;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
           <tr>
-            <td style="padding:24px 28px;background-color:#020617;border-bottom:1px solid #1e293b;">
+            <td style="padding:22px 28px;border-bottom:1px solid #f1f5f9;">
               <table width="100%" cellspacing="0" cellpadding="0">
                 <tr>
                   <td>
-                    <div style="font-size:18px;font-weight:800;color:#ffffff;">${brand.displayName}</div>
-                    <div style="font-size:12px;color:#94a3b8;margin-top:2px;">Facturation & Services Récurrents • BitTonik Pay-Hub</div>
+                    <div style="font-size:17px;font-weight:700;color:#0f172a;">${brand.displayName}</div>
+                    <div style="font-size:12px;color:#64748b;margin-top:2px;">Service Facturation &amp; Abonnements</div>
                   </td>
                   <td align="right">
-                    <span style="display:inline-block;padding:5px 11px;border-radius:999px;font-size:11px;font-weight:700;background-color:${params.badgeColor}22;color:${params.badgeColor};border:1px solid ${params.badgeColor}55;">
+                    <span style="display:inline-block;padding:4px 10px;border-radius:6px;font-size:11px;font-weight:600;background-color:#f1f5f9;color:#334155;border:1px solid #cbd5e1;">
                       ${params.badgeLabel}
                     </span>
                   </td>
@@ -431,61 +618,61 @@ export function renderBillingHtmlEmail(params: {
           </tr>
           <tr>
             <td style="padding:28px;">
-              <h1 style="margin:0 0 16px 0;font-size:20px;font-weight:800;color:#ffffff;">${params.headline}</h1>
-              <p style="margin:0 0 14px 0;font-size:14px;line-height:1.6;color:#cbd5e1;">Bonjour <strong>${params.clientName}</strong>,</p>
-              <p style="margin:0 0 22px 0;font-size:14px;line-height:1.6;color:#cbd5e1;">${params.introParagraph}</p>
+              <h2 style="margin:0 0 16px 0;font-size:18px;font-weight:700;color:#0f172a;">${params.headline}</h2>
+              <p style="margin:0 0 14px 0;font-size:14px;line-height:1.6;color:#334155;">Bonjour ${params.clientName},</p>
+              <p style="margin:0 0 22px 0;font-size:14px;line-height:1.6;color:#334155;">${params.introParagraph}</p>
 
-              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#0f172a;border:1px solid #334155;border-radius:14px;padding:18px;margin-bottom:24px;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin-bottom:24px;">
                 <tr>
-                  <td style="padding:6px 0;font-size:13px;color:#94a3b8;">Service</td>
-                  <td align="right" style="padding:6px 0;font-size:13px;font-weight:700;color:#ffffff;">${params.serviceName}</td>
+                  <td style="padding:6px 0;font-size:13px;color:#64748b;">Service concerné</td>
+                  <td align="right" style="padding:6px 0;font-size:13px;font-weight:600;color:#0f172a;">${params.serviceName}</td>
                 </tr>
                 <tr>
-                  <td style="padding:6px 0;font-size:13px;color:#94a3b8;">Facture N°</td>
-                  <td align="right" style="padding:6px 0;font-size:13px;font-family:monospace;color:#e2e8f0;">${params.invoiceNumber}</td>
+                  <td style="padding:6px 0;font-size:13px;color:#64748b;">Référence facture</td>
+                  <td align="right" style="padding:6px 0;font-size:13px;font-weight:600;color:#0f172a;">${params.invoiceNumber}</td>
                 </tr>
                 <tr>
-                  <td style="padding:6px 0;font-size:13px;color:#94a3b8;">Montant</td>
-                  <td align="right" style="padding:6px 0;font-size:16px;font-weight:800;color:${accent};">${params.amountFormatted}</td>
+                  <td style="padding:6px 0;font-size:13px;color:#64748b;">Montant</td>
+                  <td align="right" style="padding:6px 0;font-size:15px;font-weight:700;color:#0f172a;">${params.amountFormatted}</td>
                 </tr>
                 <tr>
-                  <td style="padding:6px 0;font-size:13px;color:#94a3b8;">${params.dateLabel}</td>
-                  <td align="right" style="padding:6px 0;font-size:13px;font-weight:600;color:#f8fafc;">${params.dateValue}</td>
+                  <td style="padding:6px 0;font-size:13px;color:#64748b;">${params.dateLabel}</td>
+                  <td align="right" style="padding:6px 0;font-size:13px;font-weight:600;color:#0f172a;">${params.dateValue}</td>
                 </tr>
               </table>
 
               ${
                 params.ctaUrl && params.ctaLabel
-                  ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:22px;">
+                  ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:20px;">
                       <tr>
-                        <td align="center">
-                          <a href="${params.ctaUrl}" target="_blank" style="display:inline-block;padding:14px 28px;background-color:${accent};color:#ffffff;text-decoration:none;font-weight:700;font-size:14px;border-radius:12px;">
+                        <td align="left">
+                          <a href="${params.ctaUrl}" target="_blank" style="display:inline-block;padding:12px 24px;background-color:${accent};color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;border-radius:8px;">
                             ${params.ctaLabel}
                           </a>
                         </td>
                       </tr>
                     </table>
-                    <p style="margin:0 0 18px 0;font-size:12px;color:#94a3b8;text-align:center;">
-                      Modes acceptés : <strong>MonCash (HTG)</strong>, <strong>Carte Bancaire (Stripe)</strong>, <strong>PayPal</strong>
+                    <p style="margin:0 0 16px 0;font-size:12px;color:#64748b;">
+                      Lien direct : <a href="${params.ctaUrl}" style="color:${accent};text-decoration:underline;">${params.ctaUrl}</a>
                     </p>`
                   : ""
               }
 
               ${
                 params.footerNote
-                  ? `<p style="margin:0 0 16px 0;font-size:13px;line-height:1.6;color:#94a3b8;">${params.footerNote}</p>`
+                  ? `<p style="margin:0 0 16px 0;font-size:13px;line-height:1.6;color:#475569;">${params.footerNote}</p>`
                   : ""
               }
 
-              <p style="margin:18px 0 0 0;font-size:13px;color:#cbd5e1;">
-                Bien cordialement,<br />
-                <strong>L'équipe ${brand.displayName}</strong>
+              <p style="margin:20px 0 0 0;font-size:14px;line-height:1.5;color:#334155;">
+                Cordialement,<br />
+                <strong>${brand.displayName}</strong>
               </p>
             </td>
           </tr>
           <tr>
-            <td style="padding:16px 28px;background-color:#020617;border-top:1px solid #1e293b;text-align:center;font-size:11px;color:#64748b;">
-              Notification sécurisée envoyée automatiquement par <a href="https://pay.bittonik.com" style="color:#60a5fa;text-decoration:none;">BitTonik Pay-Hub</a>
+            <td style="padding:16px 28px;background-color:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;line-height:1.5;color:#64748b;">
+              Cet email transactionnel concerne votre contrat de service actif auprès de ${brand.displayName} (BitTonik Pay-Hub • pay.bittonik.com). Pour toute question, répondez directement à ce message.
             </td>
           </tr>
         </table>

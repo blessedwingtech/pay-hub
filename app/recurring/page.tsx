@@ -122,8 +122,9 @@ export default function RecurringServicesPage() {
   // Email & Automatic Reminders State
   const [emailConfig, setEmailConfig] = useState<any>({
     enabled: true,
-    fromName: "BitTonik Pay-Hub / BWT",
-    fromEmail: "billing@bittonik.com",
+    routingMode: "PRIMARY_FIRST",
+    fromName: "Blessed Wing Technology (BWT)",
+    fromEmail: "",
     replyToEmail: "",
     bccAdminEmail: "",
     defaultReminderDaysBefore: 5,
@@ -148,6 +149,8 @@ export default function RecurringServicesPage() {
   const [emailSaving, setEmailSaving] = useState(false);
   const [emailTesting, setEmailTesting] = useState(false);
   const [runningCronNow, setRunningCronNow] = useState(false);
+  const [dnsDiagnosing, setDnsDiagnosing] = useState(false);
+  const [dnsAuditResult, setDnsAuditResult] = useState<any>(null);
   const [testEmailTarget, setTestEmailTarget] = useState("");
   const [emailFeedback, setEmailFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [sendingDirectEmail, setSendingDirectEmail] = useState(false);
@@ -454,6 +457,25 @@ export default function RecurringServicesPage() {
       setEmailFeedback({ type: "error", text: err?.message || "Échec du test SMTP" });
     } finally {
       setEmailTesting(false);
+    }
+  };
+
+  const handleRunDnsDiagnosis = async () => {
+    setDnsDiagnosing(true);
+    try {
+      const res = await fetch("/api/admin/email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ action: "diagnose" }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setDnsAuditResult(data);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setDnsDiagnosing(false);
     }
   };
 
@@ -1878,6 +1900,133 @@ export default function RecurringServicesPage() {
           </div>
 
           <form onSubmit={saveEmailSettings} className="space-y-6">
+            {/* Anti-Spam Routing Strategy & DNS Deliverability Card */}
+            <div className="glass-panel p-6 rounded-3xl border border-emerald-500/30 bg-emerald-950/10 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                    <span>Stratégie Anti-Spam Gmail &amp; Alignement DMARC</span>
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Votre domaine possède une politique stricte <code>DMARC p=quarantine</code> et <code>DKIM t=s</code>. Choisissez le routage optimal pour arriver en Boîte Principale Gmail :
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRunDnsDiagnosis}
+                  disabled={dnsDiagnosing}
+                  className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-emerald-300 transition shrink-0"
+                >
+                  {dnsDiagnosing ? "Audit DNS..." : "🔍 Vérifier SPF / DKIM / DMARC"}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                <label
+                  onClick={() => setEmailConfig({ ...emailConfig, routingMode: "SMART_GMAIL" })}
+                  className={`p-3.5 rounded-2xl border cursor-pointer transition space-y-1 ${
+                    emailConfig.routingMode === "SMART_GMAIL"
+                      ? "border-emerald-500 bg-emerald-950/40 text-white"
+                      : "border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700"
+                  }`}
+                >
+                  <div className="font-bold text-emerald-300 flex items-center justify-between">
+                    <span>★ Routage Intelligent (Recommandé)</span>
+                    <input
+                      type="radio"
+                      name="routingMode"
+                      checked={emailConfig.routingMode === "SMART_GMAIL"}
+                      onChange={() => setEmailConfig({ ...emailConfig, routingMode: "SMART_GMAIL" })}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Utilise <strong>Gmail SMTP</strong> vers les clients <code>@gmail.com</code> (zéro spam IP VPS, Reply-To vers BitTonik) et <strong>mail.bittonik.com</strong> vers tous les autres domaines.
+                  </p>
+                </label>
+
+                <label
+                  onClick={() => setEmailConfig({ ...emailConfig, routingMode: "PRIMARY_FIRST" })}
+                  className={`p-3.5 rounded-2xl border cursor-pointer transition space-y-1 ${
+                    (emailConfig.routingMode || "PRIMARY_FIRST") === "PRIMARY_FIRST"
+                      ? "border-blue-500 bg-blue-950/40 text-white"
+                      : "border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700"
+                  }`}
+                >
+                  <div className="font-bold text-blue-300 flex items-center justify-between">
+                    <span>mail.bittonik.com Prioritaire</span>
+                    <input
+                      type="radio"
+                      name="routingMode"
+                      checked={(emailConfig.routingMode || "PRIMARY_FIRST") === "PRIMARY_FIRST"}
+                      onChange={() => setEmailConfig({ ...emailConfig, routingMode: "PRIMARY_FIRST" })}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Envoie tout via <strong>mail.bittonik.com</strong> (aligné DMARC/DKIM) et bascule sur Gmail uniquement en cas de panne technique.
+                  </p>
+                </label>
+
+                <label
+                  onClick={() => setEmailConfig({ ...emailConfig, routingMode: "GMAIL_FIRST" })}
+                  className={`p-3.5 rounded-2xl border cursor-pointer transition space-y-1 ${
+                    emailConfig.routingMode === "GMAIL_FIRST"
+                      ? "border-amber-500 bg-amber-950/40 text-white"
+                      : "border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700"
+                  }`}
+                >
+                  <div className="font-bold text-amber-300 flex items-center justify-between">
+                    <span>Gmail SMTP Prioritaire (100%)</span>
+                    <input
+                      type="radio"
+                      name="routingMode"
+                      checked={emailConfig.routingMode === "GMAIL_FIRST"}
+                      onChange={() => setEmailConfig({ ...emailConfig, routingMode: "GMAIL_FIRST" })}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Envoie tous les emails via l&apos;infrastructure Google (<code>smtp.gmail.com</code>) avec <code>mail.bittonik.com</code> en secours.
+                  </p>
+                </label>
+              </div>
+
+              {emailConfig?.alignedPrimaryFrom && (
+                <div className="text-[11px] text-slate-400">
+                  Expéditeur aligné DMARC effectif sur mail.bittonik.com :{" "}
+                  <code className="text-emerald-300 font-semibold">{emailConfig.alignedPrimaryFrom}</code>
+                </div>
+              )}
+
+              {dnsAuditResult?.audit && (
+                <div className="p-3.5 rounded-2xl bg-slate-950/80 border border-slate-800 text-xs grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <span className="text-slate-400 block text-[11px]">SPF ({dnsAuditResult.audit.domain})</span>
+                    <span className={dnsAuditResult.audit.spf ? "text-emerald-400 font-mono font-semibold" : "text-rose-400"}>
+                      {dnsAuditResult.audit.spf || "Manquant"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block text-[11px]">DKIM</span>
+                    <span className={dnsAuditResult.audit.dkimFound ? "text-emerald-400 font-mono font-semibold" : "text-rose-400"}>
+                      {dnsAuditResult.audit.dkimFound ? `Actif (${dnsAuditResult.audit.dkimSelector})` : "Non détecté"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block text-[11px]">DMARC</span>
+                    <span className={dnsAuditResult.audit.dmarc ? "text-amber-300 font-mono font-semibold" : "text-rose-400"}>
+                      {dnsAuditResult.audit.dmarc || "Manquant"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block text-[11px]">Reverse DNS (PTR)</span>
+                    <span className={dnsAuditResult.audit.ptrHost ? "text-emerald-400 font-mono font-semibold" : "text-rose-400"}>
+                      {dnsAuditResult.audit.ptrHost ? `${dnsAuditResult.audit.ptrHost} (${dnsAuditResult.audit.mxIp})` : "Manquant"}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* Card 1: Primary SMTP (mail.bittonik.com) */}
               <div className="glass-panel p-6 rounded-3xl border border-slate-800 space-y-4">
