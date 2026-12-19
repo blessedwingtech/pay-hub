@@ -739,6 +739,14 @@ export default function RecurringServicesPage() {
         contract || contracts.find((c) => c.id === data.invoice?.contractId);
 
       if (matchingContract) {
+        setDirectEmailStatus(
+          data.receiptEmailSent
+            ? {
+                type: "success",
+                text: `Reçu officiel déjà expédié automatiquement par email à ${matchingContract.clientEmail}.`,
+              }
+            : null
+        );
         setCommModalData({
           contract: matchingContract,
           invoice: data.invoice,

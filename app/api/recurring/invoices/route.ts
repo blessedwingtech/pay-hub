@@ -9,6 +9,68 @@ import {
 } from "@/lib/recurring";
 import { verifyAdminAuth } from "@/lib/auth";
 
+function enrichInvoicePayload(invoice: any, nextDueDateOverride?: Date) {
+  const paymentUrl = buildInvoiceCheckoutUrl({
+    invoiceId: invoice.id,
+    invoiceNumber: invoice.invoiceNumber,
+    clientEmail: invoice.clientEmail,
+    clientName: invoice.clientName,
+    amount: Number(invoice.amount),
+    currency: invoice.currency,
+    sourceSite: invoice.sourceSite,
+    serviceName: invoice.serviceName,
+  });
+
+  const notifBase = {
+    clientName: invoice.clientName,
+    clientEmail: invoice.clientEmail,
+    clientPhone: invoice.clientPhone || undefined,
+    serviceName: invoice.serviceName,
+    sourceSite: invoice.sourceSite,
+    amount: Number(invoice.amount),
+    currency: invoice.currency,
+    startDate: invoice.contract?.startDate || invoice.createdAt,
+    dueDate: invoice.dueDate,
+    invoiceNumber: invoice.invoiceNumber,
+    paymentUrl,
+  };
+
+  const notifications = {
+    serviceStart: buildClientNotificationMessage({
+      ...notifBase,
+      messageType: "SERVICE_START",
+    }),
+    renewalDue: buildClientNotificationMessage({
+      ...notifBase,
+      messageType: "RENEWAL_DUE",
+    }),
+    gracePeriod: buildClientNotificationMessage({
+      ...notifBase,
+      messageType: "GRACE_PERIOD",
+    }),
+    paymentConfirmation: buildClientNotificationMessage({
+      ...notifBase,
+      dueDate: nextDueDateOverride || invoice.contract?.nextDueDate || invoice.dueDate,
+      messageType: "PAYMENT_CONFIRMATION",
+      provider: invoice.paymentProvider,
+    }),
+  };
+
+  const whatsappUrl = invoice.clientPhone
+    ? invoice.status === "PAID"
+      ? notifications.paymentConfirmation.whatsappUrl
+      : notifications.renewalDue.whatsappUrl
+    : "";
+
+  return {
+    ...invoice,
+    amount: Number(invoice.amount),
+    paymentUrl,
+    whatsappUrl,
+    notifications,
+  };
+}
+
 export async function GET(req: NextRequest) {
   try {
     if (!verifyAdminAuth(req)) {
@@ -37,67 +99,7 @@ export async function GET(req: NextRequest) {
       take: 100,
     });
 
-    const enriched = invoices.map((invoice) => {
-      const paymentUrl = buildInvoiceCheckoutUrl({
-        invoiceId: invoice.id,
-        invoiceNumber: invoice.invoiceNumber,
-        clientEmail: invoice.clientEmail,
-        clientName: invoice.clientName,
-        amount: Number(invoice.amount),
-        currency: invoice.currency,
-        sourceSite: invoice.sourceSite,
-        serviceName: invoice.serviceName,
-      });
-
-      const notifBase = {
-        clientName: invoice.clientName,
-        clientEmail: invoice.clientEmail,
-        clientPhone: invoice.clientPhone || undefined,
-        serviceName: invoice.serviceName,
-        sourceSite: invoice.sourceSite,
-        amount: Number(invoice.amount),
-        currency: invoice.currency,
-        startDate: invoice.contract?.startDate || invoice.createdAt,
-        dueDate: invoice.dueDate,
-        invoiceNumber: invoice.invoiceNumber,
-        paymentUrl,
-      };
-
-      const notifications = {
-        serviceStart: buildClientNotificationMessage({
-          ...notifBase,
-          messageType: "SERVICE_START",
-        }),
-        renewalDue: buildClientNotificationMessage({
-          ...notifBase,
-          messageType: "RENEWAL_DUE",
-        }),
-        gracePeriod: buildClientNotificationMessage({
-          ...notifBase,
-          messageType: "GRACE_PERIOD",
-        }),
-        paymentConfirmation: buildClientNotificationMessage({
-          ...notifBase,
-          dueDate: invoice.contract?.nextDueDate || invoice.dueDate,
-          messageType: "PAYMENT_CONFIRMATION",
-          provider: invoice.paymentProvider,
-        }),
-      };
-
-      const whatsappUrl = invoice.clientPhone
-        ? (invoice.status === "PAID"
-            ? notifications.paymentConfirmation.whatsappUrl
-            : notifications.renewalDue.whatsappUrl)
-        : "";
-
-      return {
-        ...invoice,
-        amount: Number(invoice.amount),
-        paymentUrl,
-        whatsappUrl,
-        notifications,
-      };
-    });
+    const enriched = invoices.map((invoice) => enrichInvoicePayload(invoice));
 
     return NextResponse.json({ success: true, invoices: enriched });
   } catch (error: any) {
@@ -127,39 +129,9 @@ export async function POST(req: NextRequest) {
       dueDate ? new Date(dueDate) : undefined
     );
 
-    const paymentUrl = buildInvoiceCheckoutUrl({
-      invoiceId: invoice.id,
-      invoiceNumber: invoice.invoiceNumber,
-      clientEmail: invoice.clientEmail,
-      clientName: invoice.clientName,
-      amount: Number(invoice.amount),
-      currency: invoice.currency,
-      sourceSite: invoice.sourceSite,
-      serviceName: invoice.serviceName,
-    });
-
-    const whatsappUrl = invoice.clientPhone
-      ? generateWhatsAppReminderUrl({
-          clientName: invoice.clientName,
-          clientPhone: invoice.clientPhone,
-          serviceName: invoice.serviceName,
-          sourceSite: invoice.sourceSite,
-          amount: Number(invoice.amount),
-          currency: invoice.currency,
-          dueDate: invoice.dueDate,
-          invoiceNumber: invoice.invoiceNumber,
-          paymentUrl,
-        })
-      : "";
-
     return NextResponse.json({
       success: true,
-      invoice: {
-        ...invoice,
-        amount: Number(invoice.amount),
-        paymentUrl,
-        whatsappUrl,
-      },
+      invoice: enrichInvoicePayload(invoice),
     });
   } catch (error: any) {
     console.error("[API recurring/invoices POST] Error:", error);
@@ -194,13 +166,19 @@ export async function PATCH(req: NextRequest) {
         notes: paymentMethod || "CASH_DIRECT",
       });
 
+      const fullInvoice = await prisma.invoice.findUnique({
+        where: { id: result.invoice.id },
+        include: { contract: true },
+      });
+
       return NextResponse.json({
         success: true,
+        receiptEmailSent: Boolean((result as any).receiptEmailSent),
         message: "Facture marquée comme réglée, abonnement renouvelé et prochaine échéance mise à jour.",
-        invoice: {
-          ...result.invoice,
-          amount: Number(result.invoice.amount),
-        },
+        invoice: enrichInvoicePayload(
+          fullInvoice || result.invoice,
+          (result as any).nextDueDate
+        ),
       });
     }
 
