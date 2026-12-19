@@ -16,7 +16,21 @@ const CRON_STATE_KEY = "recurring_cron_state";
 let isRenewalCheckRunning = false;
 
 /**
- * Calculates the next due date based on the chosen billing cycle.
+ * Parses a "YYYY-MM-DD" date input at 12:00:00 UTC so timezone offsets (e.g. Haiti/EST UTC-5)
+ * never shift the calendar day backward to the previous evening.
+ */
+export function parseCalendarDate(input: string | Date): Date {
+  if (input instanceof Date) return input;
+  const trimmed = String(input).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return new Date(`${trimmed}T12:00:00.000Z`);
+  }
+  return new Date(trimmed);
+}
+
+/**
+ * Calculates the next due date based on the chosen billing cycle,
+ * strictly preserving the contractual anchor day.
  */
 export function calculateNextDueDate(
   currentDate: Date,
@@ -935,15 +949,30 @@ export async function settleInvoicePayment(params: {
 
   let computedNextDueDate: Date = invoice.dueDate;
 
-  // 2. If bound to a contract, advance the next due date and reactivate
+  // 2. If bound to a contract, advance the next due date strictly from the contractual dueDate
+  //    (NOT from paidAt when paid during grace period / late!), preserving the contractual day of month.
   if (invoice.contract) {
+    const prevStatus = invoice.contract.status;
+
     computedNextDueDate = calculateNextDueDate(
-      invoice.dueDate > paidAt ? invoice.dueDate : paidAt,
+      invoice.dueDate,
       invoice.contract.billingCycle,
       invoice.contract.customDays
     );
 
-    const prevStatus = invoice.contract.status;
+    // Only if a long-suspended contract (> 1 full billing cycle overdue) is being reactivated,
+    // advance along the contractual anchor day until the next due date lies in the future.
+    if (prevStatus === "SUSPENDED" && computedNextDueDate <= paidAt) {
+      let guard = 0;
+      while (computedNextDueDate <= paidAt && guard < 120) {
+        computedNextDueDate = calculateNextDueDate(
+          computedNextDueDate,
+          invoice.contract.billingCycle,
+          invoice.contract.customDays
+        );
+        guard++;
+      }
+    }
 
     await prisma.recurringContract.update({
       where: { id: invoice.contract.id },

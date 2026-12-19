@@ -7,6 +7,7 @@ import {
   buildInvoiceCheckoutUrl,
   buildClientNotificationMessage,
   getContractReminderDaysBefore,
+  parseCalendarDate,
   runRenewalsAndRemindersCheck,
 } from "@/lib/recurring";
 import { getEmailConfig } from "@/lib/mailer";
@@ -242,8 +243,8 @@ export async function POST(req: NextRequest) {
       currency,
       billingCycle,
       customDays,
-      startDate: startDate ? new Date(startDate) : undefined,
-      firstDueDate: firstDueDate ? new Date(firstDueDate) : undefined,
+      startDate: startDate ? parseCalendarDate(startDate) : undefined,
+      firstDueDate: firstDueDate ? parseCalendarDate(firstDueDate) : undefined,
       gracePeriodDays: Number(gracePeriodDays) ?? 3,
       reminderDaysBefore:
         reminderDaysBefore !== undefined ? Number(reminderDaysBefore) : undefined,
@@ -296,7 +297,7 @@ export async function PATCH(req: NextRequest) {
       clientName: data.clientName,
       clientEmail: data.clientEmail,
       clientPhone: data.clientPhone,
-      nextDueDate: data.nextDueDate ? new Date(data.nextDueDate) : undefined,
+      nextDueDate: data.nextDueDate ? parseCalendarDate(data.nextDueDate) : undefined,
       status: data.status,
       gracePeriodDays:
         data.gracePeriodDays !== undefined

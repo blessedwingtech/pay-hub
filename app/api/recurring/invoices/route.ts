@@ -3,7 +3,8 @@ import { prisma } from "@/lib/prisma";
 import {
   createInvoiceForContract,
   buildInvoiceCheckoutUrl,
-  generateWhatsAppReminderUrl,
+  calculateNextDueDate,
+  parseCalendarDate,
   settleInvoicePayment,
   buildClientNotificationMessage,
 } from "@/lib/recurring";
@@ -50,7 +51,10 @@ function enrichInvoicePayload(invoice: any, nextDueDateOverride?: Date) {
     }),
     paymentConfirmation: buildClientNotificationMessage({
       ...notifBase,
-      dueDate: nextDueDateOverride || invoice.contract?.nextDueDate || invoice.dueDate,
+      dueDate:
+        nextDueDateOverride ||
+        invoice.contract?.nextDueDate ||
+        calculateNextDueDate(invoice.dueDate, "MONTHLY"),
       messageType: "PAYMENT_CONFIRMATION",
       provider: invoice.paymentProvider,
     }),
@@ -126,7 +130,7 @@ export async function POST(req: NextRequest) {
 
     const invoice = await createInvoiceForContract(
       contractId,
-      dueDate ? new Date(dueDate) : undefined
+      dueDate ? parseCalendarDate(dueDate) : undefined
     );
 
     return NextResponse.json({
